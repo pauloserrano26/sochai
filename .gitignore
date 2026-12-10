@@ -1,5 +1,7 @@
 # Segredos e credenciais — NUNCA versionar
 .env
+.env.*
+!.env.example
 *.env
 credentials.json
 token.json
@@ -7,13 +9,15 @@ token.json
 *_token.json
 service_account*.json
 users_auth.json
+credenciais*.txt
 
-# Base de dados local
+# Base de dados local (contém dados de participantes do estudo)
 *.db
 *.sqlite
 *.sqlite3
-*.db.bak
-*.db.pre_*
+*.db.*
+soc_database.*
+.ensaios/
 
 # Python
 __pycache__/
@@ -26,6 +30,7 @@ env/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
 
 # Logs
 *.log
@@ -43,7 +48,8 @@ _cprof*/
 # Estado da dashboard gravado por conta (ui_state.py) — local, por utilizador
 .state/
 
-# IDE
+# IDE e assistente
 .vscode/
 .idea/
 *.swp
+.claude/settings.local.json
