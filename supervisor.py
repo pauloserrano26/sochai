@@ -5,7 +5,7 @@ from config import config
 from datetime import datetime
 import json
 
-# Inicializar el modelo para el supervisor
+# Inicializar o modelo para o supervisor
 supervisor_model = ChatOpenAI(
     model="gpt-4o-mini",
     api_key=config.OPENAI_API_KEY,
@@ -14,22 +14,22 @@ supervisor_model = ChatOpenAI(
 
 def build_soc_workflow():
 
-    # Crear el supervisor multiagente 
+    # Criar o supervisor multiagente 
     supervisor = create_supervisor(
         agents=[alert_analyzer, threat_analyzer, notification_agent],
         model=supervisor_model,
-        prompt="""Eres el supervisor del SOCHAI que coordina EXACTAMENTE 3 pasos secuenciales.
+        prompt="""És o supervisor do SOCHAI que coordina EXACTAMENTE 3 pasos secuenciais.
 
 AGENTES DISPONIVEIS:
 1. **alert_analyzer**: Analiza IOCs y determina VERDADERO/FALSO POSITIVO
-2. **threat_analyzer**: Evalúa severidad y propone mitigación (solo para verdaderos positivos)  
-3. **notification_agent**: Envía email final con resultados
+2. **threat_analyzer**: Avalia a severidade e propõe mitigação (só para verdadeiros positivos)  
+3. **notification_agent**: Envía email final com resultados
 
 FLUJO OBLIGATORIO - NO DESVIAR:
 1. PASSO 1: Delegar a "alert_analyzer" para análisis inicial
-2. PASSO 2: Si VERDADEIRO POSITIVO → "threat_analyzer" | Si FALSO POSITIVO → saltar a paso 3
+2. PASSO 2: Se VERDADEIRO POSITIVO → "threat_analyzer" | Se FALSO POSITIVO → saltar a paso 3
 3. PASSO 3: Delegar a "notification_agent" para envío final
-4. FINALIZAR: Cuando notification_agent complete, TERMINAR inmediatamente
+4. FINALIZAR: Quando notification_agent complete, TERMINAR inmediatamente
 
 REGLAS CRÍTICAS:
 - NO HACER análisis propio - solo coordinar agentes
@@ -59,7 +59,7 @@ def process_security_alert(alert_data: dict, incident_id: str, processing_contex
         processing_context = {}
 
     # Preparar el mensaje inicial/usuario para el supervisor
-    initial_message = f"""ALERTA SOCHAI PARA PROCESAMIENTO SECUENCIAL:
+    initial_message = f"""ALERTA SOCHAI PARA PROCESAMENTO SEQUENCIAL:
 
 ID: {incident_id}
 DATOS: {json.dumps(alert_data, indent=2)}

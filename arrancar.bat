@@ -6,47 +6,52 @@ echo   MESI SOCHAI Platform - Arranque
 echo  =====================================================
 echo.
 
-REM Activa o ambiente virtual se existir
-if exist ".venv\Scripts\activate.bat" (
-    call .venv\Scripts\activate.bat
-) else if exist "venv\Scripts\activate.bat" (
-    call venv\Scripts\activate.bat
-)
+REM Trabalha sempre a partir da pasta do script
+cd /d "%~dp0"
 
-echo  [1/2] A iniciar API (FastAPI)...
-start "MESI API" cmd /k "python api_main.py"
+REM Usa diretamente o python do venv local (o activate.bat pode apontar para outra pasta)
+set "PY=python"
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY=%~dp0.venv\Scripts\python.exe"
+) else if exist "%~dp0venv\Scripts\python.exe" (
+    set "PY=%~dp0venv\Scripts\python.exe"
+)
+echo  Python: %PY%
+
+echo  [1/3] A iniciar API (FastAPI)...
+start "MESI API" cmd /k ""%PY%" api_main.py"
 
 echo  A aguardar que a API fique disponivel...
 set /a _tries=0
 :wait_api
-curl -s -o nul -w "%{http_code}" http://localhost:8000/health > "%TEMP%\mesi_health.txt" 2>nul
+curl -s -o nul -w "%%{http_code}" http://localhost:8000/health > "%TEMP%\mesi_health.txt" 2>nul
 set /p _code=<"%TEMP%\mesi_health.txt"
 if "%_code%"=="200" goto api_ready
 set /a _tries+=1
 if %_tries% GEQ 60 (
-    echo  Aviso: API nao respondeu apos 60s — a continuar na mesma.
+    echo  Aviso: API nao respondeu apos 60s - a continuar na mesma.
     goto api_ready
 )
-timeout /t 1 /nobreak > nul
+ping -n 2 127.0.0.1 > nul
 goto wait_api
 :api_ready
 echo  API disponivel ^(%_tries%s^).
 
-echo  [2/2] A abrir Dashboard (Streamlit)...
-start "MESI Dashboard" cmd /k "streamlit run dashboard.py --server.headless false"
+echo  [2/3] A abrir Dashboard (Streamlit)...
+start "MESI Dashboard" cmd /k ""%PY%" -m streamlit run dashboard.py --server.headless false"
 
 echo  A aguardar que o Streamlit arranque...
 set /a _tries=0
 :wait_dash
-curl -s -o nul -w "%{http_code}" http://localhost:8501 > "%TEMP%\mesi_dash.txt" 2>nul
+curl -s -o nul -w "%%{http_code}" http://localhost:8501 > "%TEMP%\mesi_dash.txt" 2>nul
 set /p _code=<"%TEMP%\mesi_dash.txt"
 if "%_code%"=="200" goto dash_ready
 set /a _tries+=1
 if %_tries% GEQ 60 (
-    echo  Aviso: Streamlit nao respondeu apos 60s — a abrir na mesma.
+    echo  Aviso: Streamlit nao respondeu apos 60s - a abrir na mesma.
     goto dash_ready
 )
-timeout /t 1 /nobreak > nul
+ping -n 2 127.0.0.1 > nul
 goto wait_dash
 :dash_ready
 echo  Streamlit disponivel ^(%_tries%s^).
@@ -78,14 +83,14 @@ goto menu
 :demo
 echo.
 echo  A gerar 12 incidentes simulados...
-python demo_incidentes.py
+"%PY%" demo_incidentes.py
 echo.
 goto menu
 
 :seed
 echo.
 echo  A adicionar ativos PME...
-python seed_pme.py
+"%PY%" seed_pme.py
 echo.
 goto menu
 

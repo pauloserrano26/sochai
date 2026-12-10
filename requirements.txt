@@ -6,6 +6,7 @@ langchain-tavily>=0.1.0
 langgraph>=0.2.0
 langgraph-supervisor>=0.0.1
 openai>=1.40.0
+anthropic>=0.40.0   # estudo do TFM (estudo_tfm.py)
 
 # ── API & Web ────────────────────────────────────────────────────────────────
 fastapi>=0.115.0
@@ -25,6 +26,9 @@ pydantic>=2.8.0
 
 # ── Threat Intelligence Tools ────────────────────────────────────────────────
 vt-py>=0.18.0
+# Leitura de emails .msg do Outlook reportados como phishing (licença GPL-3.0;
+# opcional — sem ele, os .msg são recusados com uma alternativa e o resto funciona)
+extract-msg>=0.58.0
 google-auth>=2.35.0
 google-auth-oauthlib>=1.2.0
 google-api-python-client>=2.150.0
@@ -32,3 +36,6 @@ google-api-python-client>=2.150.0
 # ── Utilities ────────────────────────────────────────────────────────────────
 python-dotenv>=1.0.0
 httpx>=0.27.0
+
+# ── Testes ───────────────────────────────────────────────────────────────────
+pytest>=8.0.0

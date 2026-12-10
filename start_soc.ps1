@@ -7,7 +7,6 @@ Write-Host "=======================================================" -Foreground
 
 $projectDir = $PSScriptRoot
 $python    = Join-Path $projectDir ".venv\Scripts\python.exe"
-$streamlit = Join-Path $projectDir ".venv\Scripts\streamlit.exe"
 
 if (-not (Test-Path $python)) {
     Write-Host "ERRO: Ambiente virtual nao encontrado em .venv" -ForegroundColor Red
@@ -30,7 +29,7 @@ Write-Host "[2] A iniciar Dashboard em http://localhost:8501 ..." -ForegroundCol
 Start-Process powershell -ArgumentList @(
     "-NoExit",
     "-Command",
-    "cd '$projectDir'; Write-Host 'SOCHAI Dashboard -- porta 8501' -ForegroundColor Cyan; & '$streamlit' run dashboard.py --server.port 8501"
+    "cd '$projectDir'; Write-Host 'SOCHAI Dashboard -- porta 8501' -ForegroundColor Cyan; & '$python' -m streamlit run dashboard.py --server.port 8501"
 )
 
 Write-Host "`n=======================================================" -ForegroundColor Green

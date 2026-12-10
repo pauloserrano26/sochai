@@ -10,12 +10,12 @@ from config import config
 # Validar configuración al iniciar
 try:  
     config.validate_required_config()
-    print("✅ Configuración de APIs validada correctamente")
+    print("✅ Configuração de APIs validada corretamente")
 except ValueError as e:
-    print(f"❌ Error de configuración: {e}")
-    print("💡 Revisa tu archivo .env y asegúrate de tener todas las API keys requeridas")
+    print(f"❌ Erro de configuração: {e}")
+    print("💡 Revisa o ficheiro .env e asegurate de ter todas as API keys requeridas")
 
-app = FastAPI(title="SOCHAI Webhook Server - PRODUCCIÓN", version="1.0.0")
+app = FastAPI(title="SOCHAI Webhook Server - PRODUÇÃO", version="1.0.0")
 
 class SecurityAlert(BaseModel):
     source: str
@@ -35,7 +35,7 @@ incidents_db = []
 
 @app.post("/webhook/alert")
 async def receive_alert(alert: SecurityAlert):
-    """Recibe alertas de seguridad y las procesa con agentes REALES usando APIs externas"""
+    """Recibe alertas de segurança e as processa com agentes REAIS usando APIs externas"""
     try:
         # Generar ID de incidente único
         incident_id = f"INC-{datetime.now().strftime('%Y%m%d%H%M%S')}-{str(uuid.uuid4())[:6]}"
@@ -45,59 +45,59 @@ async def receive_alert(alert: SecurityAlert):
         alert_data["timestamp"] = alert_data.get("timestamp") or datetime.now().isoformat()
         alert_data["incident_id"] = incident_id
         
-        print(f"🚨 Procesando alerta REAL: {incident_id}")
+        print(f"🚨 ProcesSando alerta REAL: {incident_id}")
         print(f"📊 Datos: {alert_data}")
         print(f"🌐 APIs reales: {alert_data.get('real_apis', True)}")
         
-        # Agregar información de destinatario de email si se especifica
+        # Agregar informação de destinatario de email se se especifica
         processing_context = {
             "email_recipient": alert_data.get("email_recipient"),
             "use_real_apis": alert_data.get("real_apis", True)
         }
         
-        print("🤖 Iniciando procesamiento con agentes multiagente...")
-        print("⏱️  Tiempo estimado: 45-90 segundos (APIs reales)")
+        print("🤖 Iniciando processamento com agentes multiagente...")
+        print("⏱️  Tempo estimado: 45-90 segundos (APIs reales)")
         
-        # Procesar con agentes - esto usará APIs REALES
+        # Processar com agentes - isso usará APIs REAIS
         result = process_security_alert(alert_data, incident_id, processing_context)
         
         # Guardar en "base de datos"
         incidents_db.append(result)
         
-        print(f"✅ Alerta procesada exitosamente: {incident_id}")
-        print(f"📊 Herramientas utilizadas: {result.get('tools_used', [])}")
+        print(f"✅ Alerta processada exitosamente: {incident_id}")
+        print(f"📊 Ferramentas utilizadas: {result.get('tools_used', [])}")
         
         return {
             "status": "success",
             "incident_id": incident_id,
-            "message": "Alerta procesada por agentes SOCHAI con APIs reales",
+            "message": "Alerta processada por agentes SOCHAI com APIs reais",
             "processing_time": "45-90 segundos",
             "apis_used": result.get('tools_used', []),
             "result": result
         }
         
     except Exception as e:
-        print(f"❌ Error procesando alerta: {str(e)}")
+        print(f"❌ Erro processando alerta: {str(e)}")
         
-        # Log detallado del error para debugging
+        # Log detalhado do erro para debugging
         import traceback
         print("🔍 Traceback completo:")
         print(traceback.format_exc())
         
-        # Determinar tipo de error para mejor respuesta
+        # Determinar tipo de error para melhor resposta
         error_message = str(e)
         if "API" in error_message:
             error_type = "api_error"
-            suggestion = "Verifica que todas las API keys estén configuradas correctamente"
+            suggestion = "Verifica que todas as API keys estejam configuradas correctamente"
         elif "timeout" in error_message.lower():
             error_type = "timeout_error"  
-            suggestion = "Las APIs externas están tardando más de lo esperado. Intenta de nuevo."
+            suggestion = "Las APIs externas estão tardando mais do que era esperado. Intenta de novo."
         elif "gmail" in error_message.lower():
             error_type = "gmail_error"
-            suggestion = "Gmail no está configurado. Consulta el README para setup de Google Console."
+            suggestion = "Gmail não está configurado. Consulta el README para setup de Google Console."
         else:
             error_type = "unknown_error"
-            suggestion = "Error inesperado en el procesamiento"
+            suggestion = "Erro inesperado no processamento"
         
         raise HTTPException(
             status_code=500, 
@@ -111,7 +111,7 @@ async def receive_alert(alert: SecurityAlert):
 
 @app.get("/incidents")
 async def get_incidents():
-    """Obtiene lista de incidentes procesados con información de APIs reales"""
+    """Obtem lista de incidentes processados com informação de APIs reais"""
     return {
         "incidents": incidents_db,
         "total_incidents": len(incidents_db),
@@ -121,7 +121,7 @@ async def get_incidents():
 
 @app.get("/health")
 async def health_check():
-    """Health check del sistema con estado de APIs"""
+    """Health check do sistema com estado de APIs"""
     
     # Verificar estado básico de configuración
     health_status = {
@@ -147,7 +147,7 @@ async def health_check():
 
 @app.get("/api-status")
 async def api_status():
-    """Estado detallado de todas las APIs externas"""
+    """Estado detalhado de todas as APIs externas"""
     
     status = {
         "timestamp": datetime.now().isoformat(),
@@ -159,13 +159,13 @@ async def api_status():
             },
             "tavily": {
                 "configured": bool(config.TAVILY_API_KEY),
-                "description": "Búsqueda web para AI agents",
+                "description": "Pesquisas web para AI agents",
                 "required": True,
-                "free_tier": "1000 búsquedas/mes"
+                "free_tier": "1000 procuras/mes"
             },
             "virustotal": {
                 "configured": bool(config.VIRUSTOTAL_API_KEY), 
-                "description": "Análisis de IOCs real",
+                "description": "Análise de IOCs real",
                 "required": True,
                 "rate_limits": "4 requests/min (gratis)"
             },
@@ -197,8 +197,8 @@ if __name__ == "__main__":
     print(f"✅ VirusTotal: {'Configurada' if config.VIRUSTOTAL_API_KEY else 'FALTA'}")
     print(f"✅ Gmail: {'Configurada' if config.GMAIL_CREDENTIALS_FILE else 'FALTA (opcional)'}")
     
-    print("\n🚀 Servidor listo para procesar alertas reales!")
+    print("\n🚀 Servidor listo para processar alertas reais!")
     print("📊 Dashboard: http://localhost:8501")
     print("🌐 API Health: http://localhost:8000/health")
     
-    uvicorn.run(app, host="0.0.0.0", port=config.WEBHOOK_PORT)
+                                             uvicorn.run(app, host="0.0.0.0", port=config.WEBHOOK_PORT)

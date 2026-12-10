@@ -44,17 +44,23 @@ class XAIExplainer:
         features = ml_result.get("feature_contributions", {})
         risks = ml_result.get("risk_factors", [])
 
-        factor_list = self._build_factors(features)
+        attributions = ml_result.get("feature_attributions")
+        factor_list = self._build_factors(features, attributions)
         decision_path = self._build_decision_path(alert_data, score, features)
 
         return {
             "decision_summary": ml_result.get("decision_summary", ""),
             "anomaly_score": round(score, 4),
             "confidence": ml_result.get("confidence", "N/A"),
+            "calibrated_probability": ml_result.get("calibrated_probability"),
+            "confidence_method": ml_result.get("confidence_method", ""),
             "top_contributing_factors": factor_list,
+            "attribution_method": (attributions or {}).get("method", "Valor bruto da feature (sem atribuição)"),
             "risk_factors": risks,
             "decision_path": decision_path,
-            "human_readable_summary": self._narrative(alert_data, score, risks),
+            "human_readable_summary": self._narrative(
+                alert_data, score, risks, ml_result.get("calibrated_probability")
+            ),
             "recommended_action": ml_result.get("recommended_action", ""),
             "data_completeness": self._completeness(alert_data),
             "requires_hitl": score > 0.50 or is_anomaly,
@@ -65,7 +71,26 @@ class XAIExplainer:
     # Internal helpers
     # ------------------------------------------------------------------ #
 
-    def _build_factors(self, features: Dict) -> List[Dict]:
+    def _build_factors(self, features: Dict, attributions: Optional[Dict] = None) -> List[Dict]:
+        values = (attributions or {}).get("values")
+        if values:
+            total = sum(abs(v) for v in values.values()) or 1.0
+            result = []
+            for name, phi in sorted(values.items(), key=lambda x: abs(x[1]), reverse=True)[:6]:
+                raw = features.get(name, 0.0)
+                desc_fn = FEATURE_DESCRIPTIONS.get(name)
+                share = abs(phi) / total
+                result.append({
+                    "feature": name,
+                    "value": round(float(raw), 2),
+                    "contribution": round(float(phi), 4),
+                    "share_pct": round(share * 100, 1),
+                    "direction": "aumenta o risco" if phi > 0 else "reduz o risco",
+                    "impact": "alto" if share >= 0.25 else "médio" if share >= 0.10 else "baixo",
+                    "description": desc_fn(raw) if desc_fn else f"Valor: {raw:.2f}",
+                })
+            return result
+
         result = []
         for name, val in sorted(features.items(), key=lambda x: abs(x[1]), reverse=True)[:6]:
             desc_fn = FEATURE_DESCRIPTIONS.get(name)
@@ -101,7 +126,8 @@ class XAIExplainer:
         path.append("Encaminhado para análise LLM multi-agente (L3)")
         return path
 
-    def _narrative(self, alert: Dict, score: float, risks: List[str]) -> str:
+    def _narrative(self, alert: Dict, score: float, risks: List[str],
+                   prob: Optional[float] = None) -> str:
         atype = alert.get("type", "desconhecido")
         sev = alert.get("severity", "MEDIA")
         src = alert.get("source_ip", "desconhecido")
@@ -111,6 +137,8 @@ class XAIExplainer:
             f"com IP de origem {src} e severidade {sev}. "
             f"O modelo ML atribuiu um score de anomalia de {score:.2f}/1.00. "
         )
+        if prob is not None:
+            text += f"A probabilidade calibrada de se tratar de uma ameaça real é ≈ {prob:.0%}. "
         if risks and risks[0] != "Nenhum fator de risco crítico identificado":
             text += f"Principais fatores: {'; '.join(risks[:3])}. "
 

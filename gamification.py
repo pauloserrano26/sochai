@@ -747,6 +747,23 @@ Responde APENAS em JSON válido:
             score += 15
             signals.append("Email contém anexo")
 
+        # Sinal 5: cabeçalhos técnicos — só quando o colaborador carregou o original do email
+        analysis = report.get("email_analysis") or {}
+        if analysis:
+            auth = (analysis.get("headers") or {}).get("auth") or {}
+            if auth.get("dmarc") in ("fail", "reject", "quarantine"):
+                score += 25
+            if auth.get("spf") in ("fail", "softfail"):
+                score += 15
+            if auth.get("dkim") == "fail":
+                score += 10
+            if analysis.get("mismatched_links"):
+                score += 20
+            if any(s.startswith("Responder-para") for s in analysis.get("signals", [])):
+                score += 15
+            # O Return-Path diferente é comum em envios legítimos (newsletters) — só informa
+            signals.extend(analysis.get("signals", []))
+
         score = round(min(score, 100.0), 1)
 
         if score >= 60:

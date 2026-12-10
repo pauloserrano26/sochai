@@ -1,0 +1,42 @@
+# Tema visual da SOCHAI Platform (ponto 1 das melhorias visuais).
+# Para reverter: apagar este ficheiro — o Streamlit volta ao tema por omissão.
+#
+# As cores estão em [theme.light] e [theme.dark] (sem "base" em [theme]) para que
+# o seletor System / Light / Dark do menu ⋮ continue a funcionar.
+
+[theme]
+showWidgetBorder = true
+baseRadius = "0.5rem"
+font = "sans-serif"
+codeFont = "monospace"
+
+# ---------- Tema escuro ----------
+[theme.dark]
+primaryColor = "#00d4ff"             # acento ciano (igual aos cartões KPI)
+backgroundColor = "#0a1120"          # fundo principal (azul-noite)
+secondaryBackgroundColor = "#112240" # inputs, expanders, cartões
+textColor = "#e6edf6"
+linkColor = "#4ea1ff"
+borderColor = "#1e3a5f"
+# Paleta das séries nos gráficos nativos (st.line_chart, st.bar_chart, …)
+chartCategoricalColors = ["#00d4ff", "#f5c451", "#2fd07a", "#ff5d6c", "#a78bfa", "#4ea1ff", "#fb923c", "#8899aa"]
+
+[theme.dark.sidebar]
+backgroundColor = "#0d1526"
+secondaryBackgroundColor = "#112240"
+borderColor = "#1e3a5f"
+
+# ---------- Tema claro ----------
+[theme.light]
+primaryColor = "#0284c7"             # ciano mais escuro, legível em fundo claro
+backgroundColor = "#f7f9fc"
+secondaryBackgroundColor = "#e8eef6"
+textColor = "#0f1b2d"
+linkColor = "#1d6fd8"
+borderColor = "#c9d6e6"
+chartCategoricalColors = ["#0284c7", "#d4a017", "#16a34a", "#e11d48", "#7c3aed", "#2563eb", "#ea580c", "#64748b"]
+
+[theme.light.sidebar]
+backgroundColor = "#eef3f9"
+secondaryBackgroundColor = "#e1e9f3"
+borderColor = "#c9d6e6"

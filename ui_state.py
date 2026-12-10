@@ -55,6 +55,12 @@ ACTIVE_TAB_KEY = "_active_tab"
 WIDGET_KEYS: tuple[str, ...] = (
     ACTIVE_TAB_KEY,         # tab de topo ativa
     "inc_filter",           # Operations — filtro de estado dos incidentes
+    "inc_sev_filter",       # Operations — filtro de severidade
+    "inc_limit",            # Operations — nº de incidentes carregados
+    "inc_search",           # Operations — pesquisa livre
+    "asset_search",         # Ativos — pesquisa livre
+    "user_search",          # Gamificação → Utilizadores — pesquisa livre
+    "user_grp_f",           # Gamificação → Utilizadores — filtro de grupo
     "asset_dept",           # Ativos — filtros da lista
     "asset_crit",
     "asset_type_f",
@@ -64,6 +70,8 @@ WIDGET_KEYS: tuple[str, ...] = (
     "asset_scn_genpb",
     "asset_scn_phish",
     "res_show_sim",         # Resultados — mostrar simulações sintéticas
+    "snap_series",          # Resultados — séries visíveis no gráfico de capturas
+    "snap_show_auto",       # Resultados — incluir as capturas automáticas
 )
 
 # Widgets cujas opções vêm da API. O valor é gravado, mas é validado contra as
@@ -72,6 +80,8 @@ WIDGET_KEYS: tuple[str, ...] = (
 VALIDATED_KEYS: tuple[str, ...] = (
     "scn_catalog_sel",      # Cenários — cenário do catálogo selecionado
     "asset_scn_assets",     # Cenários — ativos incluídos
+    "cmp_base",             # Resultados — captura usada como base da comparação
+    "cmp_target",           # Resultados — captura/estado usado como alvo
 )
 
 # Resultados de execuções que o utilizador disparou explicitamente e que custam
@@ -279,6 +289,24 @@ def clear(username: str) -> bool:
     st.session_state.pop(_SAVED_AT, None)
     st.session_state[_FROM_DISK] = {}
     st.session_state[_CAME_FROM_DISK] = False
+    return True
+
+
+def primeira_vez(username: str, chave: str) -> bool:
+    """
+    True na primeira vez que ``chave`` é vista por esta conta (e regista-a);
+    False daí em diante. Usado para mostrar o guia inicial só uma vez. Fica em
+    disco, ao lado do snapshot, para não reaparecer a cada arranque.
+    """
+    marca = os.path.join(_DIR, f"visto_{_slug(username)}_{_slug(chave)}.flag")
+    if os.path.exists(marca):
+        return False
+    try:
+        os.makedirs(_DIR, exist_ok=True)
+        with open(marca, "w", encoding="utf-8") as fh:
+            fh.write(datetime.now().isoformat(timespec="seconds"))
+    except OSError:
+        return False   # sem disco gravável: melhor não insistir a cada clique
     return True
 
 

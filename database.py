@@ -8,9 +8,15 @@ import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "soc_database.db")
-DATABASE_URL = f"sqlite:///{DB_PATH}"
+# SOCHAI_DB_URL permite usar outra base de dados (p. ex. nos testes: "sqlite://", em memória),
+# para não tocar na soc_database.db, que contém dados de participantes do estudo.
+DATABASE_URL = os.getenv("SOCHAI_DB_URL") or f"sqlite:///{DB_PATH}"
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+if DATABASE_URL in ("sqlite://", "sqlite:///:memory:"):
+    from sqlalchemy.pool import StaticPool   # uma única ligação: a BD em memória é partilhada
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False}, poolclass=StaticPool)
+else:
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -58,6 +64,10 @@ class AssetRelation(Base):
     target_asset = relationship("Asset", foreign_keys=[target_asset_id])
 
 
+# Momento T0 (linha de base): todos os colaboradores partem deste HRS.
+HRS_BASELINE = 50.0
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -67,11 +77,12 @@ class User(Base):
     full_name = Column(String(200))
     role = Column(String(50))                 # soc_analyst, employee, manager, admin
     department = Column(String(100))
+    grupo = Column(String(2), nullable=True)  # UC (utilizador comum) | TI (estudante de TI)
     level = Column(Integer, default=1)
     xp_points = Column(Integer, default=0)
     total_missions = Column(Integer, default=0)
     missions_completed = Column(Integer, default=0)
-    risk_score = Column(Float, default=0.0)   # Human Risk Score (0-100)
+    risk_score = Column(Float, default=HRS_BASELINE)   # Human Risk Score (0-100)
     badges = Column(JSON, default=list)
     asset_id = Column(Integer, ForeignKey("assets.id"), nullable=True)  # ativo associado ao utilizador
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -203,9 +214,13 @@ class PhishingReport(Base):
 
     # Classificação atribuída pelo SOCHAI / triagem
     verdict = Column(String(30), default="pending")  # pending, malicious, simulated, benign
+    # Veredicto da triagem automática no momento do reporte. Não muda com a revisão
+    # (o "verdict" passa a ser o do analista) — serve para medir a qualidade da triagem.
+    triage_verdict = Column(String(30))
     is_simulation = Column(Boolean, default=False)    # era uma simulação de phishing do SOCHAI?
     threat_score = Column(Float, default=0.0)         # 0-100, atribuído na triagem
     linked_incident_id = Column(String(100))          # incidente gerado, se confirmado
+    linked_campaign_id = Column(String(100))          # campanha de simulação correspondente
 
     # Recompensa de gamificação
     xp_awarded = Column(Integer, default=0)
@@ -213,6 +228,16 @@ class PhishingReport(Base):
 
     created_at = Column(DateTime, default=datetime.utcnow)
     reviewed_at = Column(DateTime)
+    reviewed_by = Column(String(100))   # analista que confirmou o veredicto final
+    first_reviewed_at = Column(DateTime)  # 1.ª revisão (reviewed_at muda se o analista rever de novo)
+
+    # Reputação no VirusTotal (domínio do remetente + URLs), guardada para não gastar quota
+    vt_results = Column(JSON)
+    vt_checked_at = Column(DateTime)
+
+    # Análise do código-fonte do email (cabeçalhos, SPF/DKIM/DMARC, IP de origem,
+    # hashes dos anexos), quando o colaborador o carregou. O email bruto não é guardado.
+    email_analysis = Column(JSON)
 
 
 class PhishingCampaign(Base):
@@ -252,6 +277,11 @@ class PhishingTarget(Base):
     username = Column(String(100))
     department = Column(String(100))
 
+    # Token único (um por destinatário) que identifica o link-isca enviado a esta
+    # pessoa. É o que liga um clique real na página de destino pública
+    # (GET /simulacao/{token}) de volta a este alvo, sem precisar de login.
+    click_token = Column(String(64), unique=True, index=True, nullable=True)
+
     # Desfecho comportamental: pending, clicked, reported, ignored
     outcome = Column(String(20), default="pending")
     sent_at = Column(DateTime, default=datetime.utcnow)
@@ -283,6 +313,128 @@ class RiskEvent(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class MetricSnapshot(Base):
+    """
+    Fotografia instantânea de TODAS as métricas da dashboard num dado momento.
+
+    É o registo que permite medir a eficácia do protótipo: fixa-se uma linha de
+    base (T0, antes de gerar incidentes e antes de os colaboradores treinarem) e
+    cada medição posterior compara-se com ela. Sem isto, o histórico do HRS só
+    existe ao nível do colaborador (RiskEvent) e perde-se a visão organizacional
+    (resiliência a phishing, KPIs do SOC, cobertura de formação) no momento em
+    que os valores mudam.
+
+    O `payload` guarda o resumo completo em JSON; as colunas desnormalizadas
+    existem só para listar, ordenar e traçar séries sem abrir cada payload.
+    """
+    __tablename__ = "metric_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    snapshot_id = Column(String(100), unique=True, nullable=False)
+    label = Column(String(200), nullable=False)
+    notes = Column(Text)
+    kind = Column(String(20), default="medicao")   # baseline | medicao | auto
+    created_by = Column(String(100))
+    trigger_ref = Column(String(100))              # incident_id que despoletou a captura
+    payload = Column(JSON, default=dict)
+
+    # Métricas de cabeçalho desnormalizadas (ver docstring)
+    hrs_medio = Column(Float)
+    hri_ponderado = Column(Float)
+    pct_risco_alto = Column(Float)
+    resilience_rate_pct = Column(Float)
+    cobertura_formacao_pct = Column(Float)
+    incidentes_total = Column(Integer)
+    missoes_concluidas = Column(Integer)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TfmTelemetria(Base):
+    """
+    Telemetria do estudo do TFM: uma linha por participante e cenário.
+
+    T0 = momento em que o alerta é mostrado; T1 = momento da resposta. O tempo de
+    reação é T1-T0 medido no servidor (o cliente não é de confiança). O cenário
+    completo (com a resposta correta) fica aqui e só é revelado depois de respondido.
+    """
+    __tablename__ = "tfm_telemetria"
+    __table_args__ = (UniqueConstraint("participante_id", "cenario_id", name="uq_tfm_part_cen"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    participante_id = Column(String(10), nullable=False, index=True)   # UC-01 … TI-15
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    grupo = Column(String(2), nullable=False)                          # UC | TI
+    cenario_id = Column(String(10), nullable=False)                    # CEN-01 …
+    vulnerabilidade = Column(String(200))
+    tipo_incidente = Column(String(200))
+    fonte = Column(String(20))                # openai | template
+    aviso = Column(String(300))
+    cenario_json = Column(JSON)               # cenário completo (inclui a resposta)
+    estado = Column(String(20), default="preparado")  # preparado | em_curso | respondido | expirado
+    t0 = Column(DateTime)
+    t1 = Column(DateTime)
+    tempo_reacao_s = Column(Float)
+    opcao = Column(String(1))
+    sucesso = Column(Integer)                 # 1 | 0 (NULL enquanto não respondido)
+    xp_ganho = Column(Integer, default=0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ConsentimentoEstudo(Base):
+    """
+    Consentimento informado de um participante do estudo TFM. Gravado uma vez,
+    antes de a ronda 1 poder ser preparada — nenhum cenário é gerado sem isto.
+
+    Os resultados do estudo são sempre reportados de forma agregada por grupo
+    (UC/TI); isto só regista que o participante leu e aceitou essas condições.
+    """
+    __tablename__ = "consentimento_estudo"
+
+    id = Column(Integer, primary_key=True, index=True)
+    participante_id = Column(String(10), unique=True, nullable=False, index=True)  # UC-01 … TI-15
+    versao_texto = Column(String(20), default="v1")
+    aceite_em = Column(DateTime, default=datetime.utcnow)
+
+
+class CalibracaoFeedback(Base):
+    """Decisão real de um analista usada para recalibrar a confiança do detetor L2."""
+    __tablename__ = "calibracao_feedback"
+
+    id = Column(Integer, primary_key=True, index=True)
+    incident_id = Column(String(50), unique=True, index=True)
+    score = Column(Float, nullable=False)          # anomaly_score do detetor no momento da revisão
+    rotulo = Column(Integer, nullable=False)       # 1 = VERDADEIRO_POSITIVO | 0 = FALSO_POSITIVO
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ConfiancaAnalista(Base):
+    """
+    Medição da confiança do analista no sistema (estudo com/sem XAI).
+
+    kind:
+      atribuicao — condição experimental sorteada (balanceada) para analista + incidente
+      revisao    — micro-questionário (1-5) + medidas comportamentais, por revisão HITL
+      final      — questionário de fim de bloco (Jian et al., 2000 + satisfação com a explicação), por condição
+    """
+    __tablename__ = "confianca_analista"
+    __table_args__ = (UniqueConstraint("analista", "incident_id", "kind", "condicao", name="uq_conf_analista"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    analista = Column(String(80), nullable=False, index=True)
+    kind = Column(String(12), nullable=False)             # atribuicao | revisao | final
+    condicao = Column(String(14), nullable=False)         # XAI_COMPLETO | BASELINE
+    incident_id = Column(String(50), default="")          # vazio no questionário final
+    respostas = Column(JSON, default=dict)                # itens → valor
+    pontuacao = Column(Float)                             # confiança agregada (média; 1-5 revisão, 1-7 final)
+    decisao = Column(String(30))
+    concordou = Column(Integer)                           # 1 se não rejeitou a deteção (≠ FALSO_POSITIVO)
+    tempo_decisao_min = Column(Float)
+    anomaly_score = Column(Float)
+    prob_calibrada = Column(Float)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 def create_tables():
     Base.metadata.create_all(bind=engine)
 
@@ -309,6 +461,9 @@ def run_migrations():
                 conn.execute(text(
                     "ALTER TABLE users ADD COLUMN asset_id INTEGER REFERENCES assets(id)"
                 ))
+        if "grupo" not in existing_user_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN grupo VARCHAR(2)"))
 
     if "assets" in inspector.get_table_names():
         existing_asset_cols = {c["name"] for c in inspector.get_columns("assets")}
@@ -317,6 +472,57 @@ def run_migrations():
                 conn.execute(text("ALTER TABLE assets ADD COLUMN services JSON"))
             if "config" not in existing_asset_cols:
                 conn.execute(text("ALTER TABLE assets ADD COLUMN config JSON"))
+
+    if "metric_snapshots" in inspector.get_table_names():
+        existing_snap_cols = {c["name"] for c in inspector.get_columns("metric_snapshots")}
+        if "trigger_ref" not in existing_snap_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE metric_snapshots ADD COLUMN trigger_ref VARCHAR(100)"))
+
+    if "phishing_reports" in inspector.get_table_names():
+        existing_rpt_cols = {c["name"] for c in inspector.get_columns("phishing_reports")}
+        if "linked_campaign_id" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN linked_campaign_id VARCHAR(100)"))
+        if "reviewed_by" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN reviewed_by VARCHAR(100)"))
+        if "vt_results" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN vt_results JSON"))
+        if "vt_checked_at" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN vt_checked_at DATETIME"))
+        if "email_analysis" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN email_analysis JSON"))
+        if "triage_verdict" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN triage_verdict VARCHAR(30)"))
+                # Nos reportes ainda por rever, o verdict continua a ser o da triagem.
+                # Nos já revistos perdeu-se: ficam fora da medição da qualidade da triagem.
+                conn.execute(text(
+                    "UPDATE phishing_reports SET triage_verdict = verdict WHERE reviewed_at IS NULL"
+                ))
+        if "first_reviewed_at" not in existing_rpt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_reports ADD COLUMN first_reviewed_at DATETIME"))
+                conn.execute(text(
+                    "UPDATE phishing_reports SET first_reviewed_at = reviewed_at WHERE reviewed_at IS NOT NULL"
+                ))
+
+    if "phishing_targets" in inspector.get_table_names():
+        existing_tgt_cols = {c["name"] for c in inspector.get_columns("phishing_targets")}
+        if "click_token" not in existing_tgt_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE phishing_targets ADD COLUMN click_token VARCHAR(64)"))
+        # ALTER TABLE ... ADD COLUMN não aplica o UNIQUE da definição do modelo em
+        # bases já existentes — cria-se o índice à parte (idempotente).
+        with engine.begin() as conn:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_phishing_targets_click_token "
+                "ON phishing_targets (click_token)"
+            ))
 
 
 def get_db():

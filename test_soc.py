@@ -4,8 +4,14 @@ Test suite for MESI SOCHAI Platform.
 Tests all modules that do NOT require live API keys.
 """
 
+import os
 import sys
 import traceback
+
+# Os testes nunca tocam na base de dados real (soc_database.db, com dados do estudo):
+# o módulo database passa a usar uma base SQLite em memória, criada e preenchida no arranque.
+# Tem de ser definido ANTES de qualquer import que carregue o módulo database.
+os.environ["SOCHAI_DB_URL"] = "sqlite://"
 
 PASS = 0
 FAIL = 0
@@ -32,6 +38,9 @@ print("=" * 60)
 print("\n[1] Database (SQLAlchemy / SQLite)")
 
 import database as db
+
+if db.engine.url.database not in (None, "", ":memory:"):
+    sys.exit(f"ABORTADO: os testes iam usar a base de dados real ({db.engine.url}). Nada foi alterado.")
 
 def test_tables_created():
     from sqlalchemy import inspect
@@ -192,6 +201,150 @@ test("XAI gera explicacao", test_xai_explain)
 test("HITL adiciona a fila", test_hitl_queue)
 test("HITL submete revisao", test_hitl_submit)
 test("HITL stats", test_hitl_stats)
+
+# ------------------------------------------------------------------ #
+# 4b. Atribuição Shapley, calibração e medição da confiança
+# ------------------------------------------------------------------ #
+print("\n[4b] Atribuicao, calibracao e confianca do analista")
+
+import numpy as np
+from calibracao import CalibradorConfianca, MIN_FEEDBACK
+
+_ALERTA_CRIT = {
+    "type": "ransomware", "severity": "CRITICA", "source_ip": "185.220.101.1", "port": 4444,
+    "description": "Multiple encrypted files detected after suspicious connection",
+}
+
+def test_shapley_eficiencia():
+    _, _, expl = ml_detector.detect(_ALERTA_CRIT)
+    a = expl["feature_attributions"]
+    soma = sum(a["values"].values())
+    assert abs(soma - (a["alert_score"] - a["baseline_score"])) < 1e-3, (soma, a)
+
+def test_xai_usa_atribuicoes():
+    _, _, expl = ml_detector.detect(_ALERTA_CRIT)
+    fatores = xai_explainer.explain(_ALERTA_CRIT, expl)["top_contributing_factors"]
+    assert "contribution" in fatores[0] and "direction" in fatores[0]
+    contribs = [abs(f["contribution"]) for f in fatores]
+    assert contribs == sorted(contribs, reverse=True)
+
+def test_prob_calibrada_no_detect():
+    _, _, expl = ml_detector.detect(_ALERTA_CRIT)
+    assert 0.01 <= expl["calibrated_probability"] <= 0.99
+    assert "P(ameaça real)" in expl["confidence"]
+    _, _, normal = ml_detector.detect({"type": "scan", "severity": "BAIXA", "description": "Port scan"})
+    assert expl["calibrated_probability"] > normal["calibrated_probability"]
+
+def test_calibracao_melhora_brier_e_ece():
+    m = ml_detector.calibrador.metricas
+    assert m["brier_calibrado"] < m["brier_score_bruto"]
+    assert m["ece_calibrado"] < m["ece_score_bruto"]
+    assert m["ece_calibrado"] < 0.05, m["ece_calibrado"]
+
+def test_calibrador_monotono():
+    cal = ml_detector.calibrador
+    ps = [cal.prob(s) for s in np.linspace(0, 1, 41)]
+    assert all(b >= a - 1e-12 for a, b in zip(ps, ps[1:]))
+
+def test_recalibrar_com_feedback_real():
+    cal = CalibradorConfianca()
+    cal.ajustar_sintetico(ml_detector._score_batch)
+    antes = cal.prob(0.52)
+    assert cal.recalibrar([(0.52, 1)] * 5) is False and cal.fonte == "sintetico"   # poucos exemplos
+    fb = [(0.52, 0)] * 25 + [(0.52, 1)] * 5 + [(0.9, 1)] * 10
+    assert len(fb) >= MIN_FEEDBACK and cal.recalibrar(fb) is True
+    assert cal.fonte == "sintetico+analistas" and cal.n_feedback == len(fb)
+    assert cal.prob(0.52) < antes     # os analistas rejeitam estes alertas -> menos confiança
+
+test("Shapley: soma = score(alerta) - score(referencia)", test_shapley_eficiencia)
+test("XAI ordena fatores por contribuicao real", test_xai_usa_atribuicoes)
+test("Probabilidade calibrada no detect()", test_prob_calibrada_no_detect)
+test("Calibracao reduz Brier e ECE (holdout)", test_calibracao_melhora_brier_e_ece)
+test("Calibrador monotono", test_calibrador_monotono)
+test("Recalibracao com decisoes de analistas", test_recalibrar_com_feedback_real)
+
+# --- confiança do analista (API sobre BD em memória: não toca na BD real) ---
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import api_confianca
+
+_eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+db.Base.metadata.create_all(bind=_eng)
+_Sess = sessionmaker(bind=_eng)
+
+def _get_db_mem():
+    s = _Sess()
+    try:
+        yield s
+    finally:
+        s.close()
+
+_app = FastAPI()
+_app.include_router(api_confianca.router)
+_app.dependency_overrides[db.get_db] = _get_db_mem
+_cli = TestClient(_app)
+
+def _revisao_hitl(inc, analista, decisao="VERDADEIRO_POSITIVO", score=0.8):
+    hitl_manager.request_review(
+        inc, {"type": "malware"},
+        {"calibrated_probability": 0.7, "hitl_sla_minutes": 30}, {"anomaly_score": score},
+    )
+    hitl_manager.submit_review(inc, analista, decisao, "")
+
+def test_jian_pontuacao():
+    todos_max = {k: (1 if k in api_confianca.JIAN_INVERTIDOS else 7) for k in api_confianca.ITENS_JIAN}
+    assert api_confianca.pontuacao_jian(todos_max)["jian_total"] == 7.0
+    neutro = {k: 4 for k in api_confianca.ITENS_JIAN}
+    assert api_confianca.pontuacao_jian(neutro)["jian_total"] == 4.0
+
+def test_atribuicao_balanceada_e_estavel():
+    conds = []
+    for i in range(6):
+        r = _cli.post("/api/confianca/atribuir", json={"analista": "ana", "incident_id": f"INC-A{i}"}).json()
+        conds.append(r["condicao"])
+    assert conds.count("XAI_COMPLETO") == 3 and conds.count("BASELINE") == 3
+    assert all(a != b for a, b in zip(conds, conds[1:]))     # alterna
+    again = _cli.post("/api/confianca/atribuir", json={"analista": "ana", "incident_id": "INC-A0"}).json()
+    assert again["condicao"] == conds[0]                       # idempotente
+
+def test_micro_questionario_validacoes():
+    q = {"analista": "bia", "incident_id": "INC-B1", "confianca_recomendacao": 4, "compreensao": 4, "utilidade": 5}
+    assert _cli.post("/api/confianca/revisao", json=q).status_code == 409        # sem condicao atribuida
+    _cli.post("/api/confianca/atribuir", json={"analista": "bia", "incident_id": "INC-B1"})
+    assert _cli.post("/api/confianca/revisao", json=q).status_code == 409        # revisao HITL por submeter
+    _revisao_hitl("INC-B1", "outra.pessoa")
+    assert _cli.post("/api/confianca/revisao", json=q).status_code == 403        # revisao de outro analista
+    _revisao_hitl("INC-B2", "bia", decisao="FALSO_POSITIVO")
+    _cli.post("/api/confianca/atribuir", json={"analista": "bia", "incident_id": "INC-B2"})
+    assert _cli.post("/api/confianca/revisao", json={**q, "incident_id": "INC-B2", "utilidade": 9}).status_code == 422
+    ok = _cli.post("/api/confianca/revisao", json={**q, "incident_id": "INC-B2"})
+    assert ok.status_code == 200 and ok.json()["pontuacao"] == round((4 + 4 + 5) / 3, 3)
+    assert _cli.post("/api/confianca/revisao", json={**q, "incident_id": "INC-B2"}).status_code == 409  # duplicado
+
+def test_questionario_final_e_resumo():
+    jian = {k: (2 if k in api_confianca.JIAN_INVERTIDOS else 6) for k in api_confianca.ITENS_JIAN}
+    assert _cli.post("/api/confianca/final", json={
+        "analista": "bia", "condicao": "XAI_COMPLETO", "respostas": jian}).status_code == 422   # faltam itens ESS
+    ess = {k: 6 for k in api_confianca.ITENS_ESS}
+    r = _cli.post("/api/confianca/final", json={"analista": "bia", "condicao": "XAI_COMPLETO",
+                                                "respostas": {**jian, **ess}})
+    assert r.status_code == 200 and r.json()["jian_total"] == round((5 * 6 + 7 * 6) / 12, 3)
+    r = _cli.post("/api/confianca/final", json={"analista": "bia", "condicao": "BASELINE", "respostas": jian})
+    assert r.status_code == 200 and "ess" not in r.json()
+    res = _cli.get("/api/confianca/resumo").json()
+    assert res["questionario_final"]["XAI_COMPLETO"]["n"] == 1
+    assert res["questionario_final"]["XAI_COMPLETO"]["satisfacao_explicacao_media_1a7"] == 6.0
+    assert "n insuficiente" in res["jian_emparelhado"].get("nota", "")
+    assert _cli.get("/api/confianca/dados.csv").status_code == 200
+
+test("Escala de Jian: inversao dos itens de desconfianca", test_jian_pontuacao)
+test("Condicao experimental balanceada e estavel", test_atribuicao_balanceada_e_estavel)
+test("Micro-questionario: validacoes e dados do servidor", test_micro_questionario_validacoes)
+test("Questionario final, resumo e CSV", test_questionario_final_e_resumo)
 
 # ------------------------------------------------------------------ #
 # 5. SOAR

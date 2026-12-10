@@ -4,30 +4,52 @@ Combines: Alert ingestion, ML detection, Playbook generation, XAI/HITL,
 SOAR execution, Gamification, Assets CRUD, and Incident management.
 """
 
+import base64
+import binascii
 import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+import analise_triagem
 import asset_threat_model
+import email_parser
+import ensaios
+import metrics_snapshot
+from api_confianca import router as confianca_router
+from api_estudo import router as estudo_router
+from calibracao import DECISAO_PARA_ROTULO, MIN_FEEDBACK
 from config import config
 from database import (
-    Asset, AssetRelation, GamificationMission, Incident, Playbook, PhishingReport,
-    PhishingCampaign, PhishingTarget, RiskEvent,
+    CalibracaoFeedback, HRS_BASELINE, Asset, AssetRelation, GamificationMission, Incident, MetricSnapshot, Playbook,
+    PhishingReport, PhishingCampaign, PhishingTarget, RiskEvent,
     SessionLocal, User, UserMission, get_db,
 )
 from gamification import gamification_engine, GamificationEngine
-from ml_detection import get_ml_detector
+from ml_detection import get_ml_detector, recalibrar_com_feedback
 from playbook_engine import playbook_engine
 from scenario_data import CENARIOS, ATTACK_SCENARIOS
 from soar_executor import soar_executor
 from xai_hitl import hitl_manager, xai_explainer
+
+def _recalibrar_a_partir_da_bd(db: Optional[Session] = None) -> bool:
+    """Reajusta a confiança do L2 com as decisões reais já guardadas (VP/FP dos analistas)."""
+    own = db is None
+    db = db or SessionLocal()
+    try:
+        fb = [(r.score, r.rotulo) for r in db.query(CalibracaoFeedback).all()]
+    finally:
+        if own:
+            db.close()
+    return recalibrar_com_feedback(fb)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -45,6 +67,7 @@ async def lifespan(app: FastAPI):
             "severity": "BAIXA",
         })
         playbook_engine.retrieve("warm-up", top_k=1)
+        _recalibrar_a_partir_da_bd()
         print("[SOCHAI] L2/L3 aquecidos — o primeiro alerta já não paga o arranque.")
     except Exception as exc:
         print(f"[AVISO] Warm-up L2/L3 falhou ({exc}) — o primeiro alerta será mais lento.")
@@ -64,6 +87,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Estudo do TFM (UC vs TI): participantes, sessões cronometradas e telemetria.
+app.include_router(estudo_router)
+# Confiança do analista no sistema (com/sem XAI): questionários e medidas comportamentais.
+app.include_router(confianca_router)
 
 
 # ================================================================== #
@@ -115,6 +143,7 @@ class UserIn(BaseModel):
     full_name: Optional[str] = None
     role: str = "employee"
     department: Optional[str] = None
+    grupo: Optional[Literal["UC", "TI"]] = None
     asset_id: Optional[int] = None
 
 
@@ -169,6 +198,13 @@ class PhishingReportIn(BaseModel):
     body_snippet: Optional[str] = ""
     urls: List[str] = []
     has_attachment: bool = False
+    # Código-fonte do email (.eml ou «Mostrar original»), em base64. Opcional:
+    # quando vem, o servidor extrai cabeçalhos, links e hashes dos anexos.
+    raw_email_b64: Optional[str] = None
+
+
+class RawEmailIn(BaseModel):
+    raw_email_b64: str
 
 
 class ReportReviewIn(BaseModel):
@@ -190,6 +226,20 @@ class OutcomeIn(BaseModel):
     outcome: str                            # clicked, reported, ignored
     time_to_action_seconds: Optional[float] = None
     submitted_credentials: bool = False
+
+
+# ── Snapshots de métricas (linha de base e medições) ──
+class SnapshotIn(BaseModel):
+    label: str
+    notes: Optional[str] = ""
+    kind: str = "medicao"                   # baseline | medicao
+    created_by: Optional[str] = None
+
+
+class SnapshotUpdateIn(BaseModel):
+    label: Optional[str] = None
+    notes: Optional[str] = None
+    kind: Optional[str] = None
 
 @app.get("/health", tags=["Sistema"])
 def health():
@@ -301,6 +351,25 @@ def _resolve_pending_missions(pending: List[Dict]) -> List[Dict]:
     return out
 
 
+def _auto_snapshot(db: Session, label: str, notes: str, kind: str,
+                   trigger_ref: Optional[str] = None):
+    """
+    Captura automática de métricas. Nunca deixa cair a ingestão: medir é
+    acessório ao pipeline, por isso uma falha aqui é registada e ignorada.
+    """
+    if not config.AUTO_SNAPSHOT_ON_INCIDENT:
+        return None
+    try:
+        return metrics_snapshot.persist(
+            db, _current_summary(db), label=label, notes=notes,
+            kind=kind, created_by="auto", trigger_ref=trigger_ref,
+        )
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        print(f"[AVISO] Captura automática de métricas falhou ({exc}) — ingestão não afetada.")
+        return None
+
+
 def _ingest_alert(alert: AlertIn, db: Session, defer_missions: bool = False) -> Dict:
     """
     Ingest an alert and run the full pipeline:
@@ -312,6 +381,18 @@ def _ingest_alert(alert: AlertIn, db: Session, defer_missions: bool = False) -> 
     `_pending_missions` para quem chama a resolver de uma vez — em paralelo, ou
     em background — em vez de a somar incidente a incidente.
     """
+    # T0: se ainda não há nenhuma captura, esta é a última oportunidade de
+    # fotografar a organização ANTES de o primeiro incidente a alterar. Feito
+    # aqui, e não depois do commit, porque o estado anterior deixa de existir.
+    if config.AUTO_SNAPSHOT_ON_INCIDENT and db.query(MetricSnapshot).count() == 0:
+        _auto_snapshot(
+            db,
+            "Linha de base automática — antes do primeiro incidente",
+            "Capturada pelo pipeline no primeiro alerta ingerido, antes de o "
+            "incidente ser registado e de o risco dos colaboradores ser afetado.",
+            "baseline",
+        )
+
     incident_id = f"INC-{datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
     alert_dict = alert.model_dump()
     asset = _resolve_asset(alert_dict, db)
@@ -401,6 +482,20 @@ def _ingest_alert(alert: AlertIn, db: Session, defer_missions: bool = False) -> 
     # sempre feitos aqui; só a geração da missão é que pode ser diferida.
     if not defer_missions:
         _resolve_pending_missions(pending_missions)
+
+    # Estado depois deste incidente: um ponto na série alinhado com o fluxo de
+    # incidentes. A geração diferida da missão não é esperada de propósito —
+    # criar a missão não altera nenhum dos contadores do resumo (só completá-la
+    # altera), e esperar por uma chamada LLM atrasaria a resposta ao analista.
+    _auto_snapshot(
+        db,
+        f"Incidente {incident_id}",
+        f"{alert.type} · {alert.severity}"
+        + (f" · ativo: {asset.name}" if asset else " · sem ativo associado")
+        + (f" · {len(affected_users)} colaborador(es) afetado(s)" if affected_users else ""),
+        "auto",
+        incident_id,
+    )
 
     out = {
         "incident_id": incident_id,
@@ -521,6 +616,19 @@ _SCENARIO_PHISHING_TEMPLATE = {
     "account_compromise": "ceo_fraud",
 }
 
+# Base pública da página de destino da simulação (GET /simulacao/{token}).
+# É esta que vai no link-isca enviado a cada colaborador — nunca o lure_url
+# fictício do template (esse só serve de pré-visualização na campanha).
+SIM_BASE_URL = f"http://127.0.0.1:{config.WEBHOOK_PORT}"
+
+
+def _novo_click_token() -> str:
+    return uuid.uuid4().hex
+
+
+def _url_simulacao(token: str) -> str:
+    return f"{SIM_BASE_URL}/simulacao/{token}"
+
 
 def _launch_scenario_phishing(db: Session, tpl_key: str, incident_id: str) -> Dict:
     """
@@ -545,11 +653,15 @@ def _launch_scenario_phishing(db: Session, tpl_key: str, incident_id: str) -> Di
     db.add(campaign)
     db.flush()
     employees = db.query(User).filter(User.role == "employee").all()
+    links: Dict[str, str] = {}
     for u in employees:
+        token = _novo_click_token()
         db.add(PhishingTarget(
             campaign_id=campaign.id, user_id=u.id,
             username=u.username, department=u.department, outcome="pending",
+            click_token=token,
         ))
+        links[u.username] = _url_simulacao(token)
     db.commit()
     return {
         "campaign_id": campaign_id,
@@ -557,6 +669,7 @@ def _launch_scenario_phishing(db: Session, tpl_key: str, incident_id: str) -> Di
         "template_type": tpl_key,
         "targets": len(employees),
         "based_on_incident": incident_id,
+        "links_simulacao": links,
     }
 
 
@@ -968,7 +1081,30 @@ def submit_review(
             inc.status = "closed"
         db.commit()
 
+    # Decisão real → rótulo para recalibrar a confiança do L2 (ESCALAR não é rótulo)
+    rotulo = DECISAO_PARA_ROTULO.get(review.decision)
+    if rotulo is not None and result.get("anomaly_score") is not None:
+        if not db.query(CalibracaoFeedback).filter_by(incident_id=incident_id).first():
+            db.add(CalibracaoFeedback(
+                incident_id=incident_id, score=float(result["anomaly_score"]), rotulo=rotulo,
+            ))
+            db.commit()
+            _recalibrar_a_partir_da_bd(db)
+
     return result
+
+
+@app.get("/api/ml/calibracao", tags=["HITL"])
+def calibracao_ml():
+    """Qualidade da calibração da confiança do L2: Brier, ECE e curva de fiabilidade."""
+    cal = get_ml_detector().calibrador
+    return {
+        "metodo": cal.descricao(),
+        "fonte": cal.fonte,
+        "n_feedback": cal.n_feedback,
+        "min_feedback_para_recalibrar": MIN_FEEDBACK,
+        **cal.metricas,
+    }
 
 
 @app.get("/api/hitl/stats", tags=["HITL"])
@@ -1250,6 +1386,8 @@ def update_user(user_id: int, user: UserIn, db: Session = Depends(get_db)):
         if not a:
             raise HTTPException(404, "Ativo não encontrado")
     for field, value in user.model_dump().items():
+        if field == "grupo" and "grupo" not in user.model_fields_set:
+            continue  # clientes antigos que não enviam o grupo não o apagam
         setattr(u, field, value)
     db.commit()
     db.refresh(u)
@@ -1294,11 +1432,21 @@ def submit_mission(
     if not sc:
         raise HTTPException(404, "Cenário não encontrado")
 
-    result = gamification_engine.evaluate_mission(payload.answers, sc)
-
     user = db.query(User).filter(User.id == payload.user_id).first()
     if not user:
         raise HTTPException(404, "Utilizador não encontrado")
+
+    # Cada missão só pode ser submetida uma vez por utilizador: sem esta guarda,
+    # repetir a submissão permitia acumular XP e baixar o risk score indefinidamente.
+    ja_submetida = db.query(RiskEvent.id).filter(
+        RiskEvent.user_id == user.id,
+        RiskEvent.event_type == "mission",
+        RiskEvent.detail == str(scenario_id)[:200],
+    ).first()
+    if ja_submetida:
+        raise HTTPException(409, "Esta missão já foi submetida por este utilizador")
+
+    result = gamification_engine.evaluate_mission(payload.answers, sc)
 
     # Update user XP and stats
     user.xp_points = (user.xp_points or 0) + result["xp_earned"]
@@ -1340,22 +1488,125 @@ def submit_mission(
     }
 
 
+def _norm_url(url: str) -> str:
+    return (url or "").strip().lower().rstrip("/")
+
+
+def _match_campaign(db: Session, sender: str, urls: List[str]) -> Optional[PhishingCampaign]:
+    """
+    Procura a campanha de simulação que corresponde a um email reportado.
+    Prioriza o link-isca (mais fiável); o remetente simulado é o critério de recurso.
+    """
+    reported_urls = {_norm_url(u) for u in (urls or []) if u}
+    sender_norm = (sender or "").strip().lower()
+    by_sender = None
+    for c in db.query(PhishingCampaign).order_by(PhishingCampaign.created_at.desc()).all():
+        if c.lure_url and _norm_url(c.lure_url) in reported_urls:
+            return c
+        if by_sender is None and c.status == "active" and c.sender \
+                and c.sender.strip().lower() == sender_norm:
+            by_sender = c
+    return by_sender
+
+
+def _campaign_exposure(campaign: PhishingCampaign, reported_at: Optional[datetime]) -> Dict:
+    """Quem clicou na isca de uma campanha, e se o clique foi antes ou depois do reporte."""
+    clicked = []
+    for t in campaign.targets:
+        if t.outcome != "clicked":
+            continue
+        after = bool(reported_at and t.action_at and t.action_at > reported_at)
+        clicked.append({
+            "user_id": t.user_id,
+            "username": t.username,
+            "department": t.department,
+            "clicked_at": t.action_at.isoformat() if t.action_at else None,
+            "clicked_after_report": after,
+            "submitted_credentials": bool(t.submitted_credentials),
+        })
+    clicked.sort(key=lambda x: x["clicked_at"] or "")
+    return {
+        "campaign_id": campaign.campaign_id,
+        "campaign_name": campaign.name,
+        "lure_url": campaign.lure_url,
+        "total_targets": len(campaign.targets),
+        "clicked_count": len(clicked),
+        "clicked_after_report_count": sum(1 for c in clicked if c["clicked_after_report"]),
+        "credentials_submitted_count": sum(1 for c in clicked if c["submitted_credentials"]),
+        "clicked": clicked,
+    }
+
+
+def _parse_raw_email(raw_b64: str) -> Dict[str, Any]:
+    """Descodifica e analisa o código-fonte do email; 413/422 com mensagem para o colaborador."""
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(422, "O conteúdo do email não veio bem codificado (base64 inválido)")
+    if len(raw) > email_parser.MAX_EMAIL_BYTES:
+        raise HTTPException(413, "O email é demasiado grande (máximo 5 MB).")
+    try:
+        return email_parser.parse_email(raw)
+    except email_parser.EmailParseError as e:
+        raise HTTPException(422, str(e))
+
+
+@app.post("/api/phishing/parse-email", tags=["Phishing Report"])
+def parse_reported_email(payload: RawEmailIn):
+    """
+    Lê o código-fonte de um email (.eml ou «Mostrar original») e devolve os campos
+    para pré-preencher o formulário de reporte, mais os sinais técnicos encontrados.
+    Não guarda nada nem contacta serviços externos.
+    """
+    return _parse_raw_email(payload.raw_email_b64)
+
+
 @app.post("/api/phishing/report", tags=["Phishing Report"])
 def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
     """
     Um colaborador reporta um email suspeito (botão de reporte estilo Cofense).
     O sistema faz triagem automática, recompensa o colaborador, e — se a ameaça
     for provável — cria telemetria/incidente no SOCHAI. Fecha o ciclo L5 -> L1.
+    Se o email corresponder a uma campanha de simulação, o reporte fica ligado
+    à campanha e a resposta indica que colegas já clicaram na isca.
+    Se vier o código-fonte do email, completa os campos com o que dele se extrai.
     """
     user = db.query(User).filter(User.id == payload.reporter_id).first()
     if not user:
         raise HTTPException(404, "Utilizador não encontrado")
 
+    analysis = None
+    if payload.raw_email_b64:
+        parsed = _parse_raw_email(payload.raw_email_b64)
+        analysis = email_parser.analysis_summary(parsed)
+        # O que o colaborador escreveu prevalece; o original completa o que falta
+        payload.sender = payload.sender.strip() or parsed["sender"]
+        payload.subject = payload.subject or parsed["subject"]
+        payload.body_snippet = payload.body_snippet or parsed["body"]
+        known = {u.strip().lower() for u in payload.urls}
+        payload.urls = list(payload.urls) + [u for u in parsed["urls"] if u.lower() not in known]
+        payload.has_attachment = payload.has_attachment or any(
+            not a.get("inline") for a in parsed["attachments"]
+        )
+    if not (payload.sender or "").strip():
+        raise HTTPException(422, "Falta o endereço do remetente")
+
     report_id = f"RPT-{datetime.now().strftime('%Y%m%d%H%M%S')}-{str(uuid.uuid4())[:6]}"
-    report_dict = payload.model_dump()
+    report_dict = payload.model_dump(exclude={"raw_email_b64"})
+    report_dict["email_analysis"] = analysis
+    now = datetime.utcnow()
 
     # Triagem automática (heurística) — prioriza, não substitui o analista
     triage = gamification_engine.triage_report(report_dict)
+
+    # Correlação com campanhas de simulação: uma isca do SOCHAI não é um incidente real
+    campaign = _match_campaign(db, payload.sender, payload.urls)
+    if campaign:
+        triage["verdict"] = "simulated"
+        triage["requires_soc_review"] = False
+        triage["signals"] = list(triage.get("signals", [])) + [
+            f"Corresponde à campanha de simulação {campaign.campaign_id}"
+        ]
 
     # Recompensa de gamificação (reportar reduz o risco humano)
     reward = gamification_engine.reward_for_report(
@@ -1379,6 +1630,12 @@ def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
                 "urls": payload.urls,
                 "report_id": report_id,
                 "triage_signals": triage["signals"],
+                **({
+                    "origin_ip": analysis["headers"].get("origin_ip"),
+                    "email_auth": analysis["headers"].get("auth"),
+                    "attachment_hashes": [a["sha256"] for a in analysis["attachments"]
+                                          if not a.get("inline")],
+                } if analysis else {}),
             },
             ml_score=triage["threat_score"] / 100.0,
             hitl_required=triage["requires_soc_review"],
@@ -1396,12 +1653,33 @@ def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
         urls=payload.urls,
         has_attachment=payload.has_attachment,
         verdict=triage["verdict"],
+        triage_verdict=triage["verdict"],
+        is_simulation=campaign is not None,
         threat_score=triage["threat_score"],
         linked_incident_id=linked_incident_id,
+        linked_campaign_id=campaign.campaign_id if campaign else None,
         xp_awarded=reward["xp_awarded"],
         risk_reduction=reward["risk_reduction"],
+        created_at=now,
+        email_analysis=analysis,
     )
     db.add(rpt)
+
+    # Registar o reporte como desfecho do alvo na campanha. A recompensa já foi
+    # dada pelo reporte, por isso não se aplica a de reward_for_outcome (evita XP a dobrar).
+    # Quem já clicou mantém "clicked": o clique aconteceu, mesmo que tenha reportado depois.
+    if campaign:
+        target = db.query(PhishingTarget).filter(
+            PhishingTarget.campaign_id == campaign.id,
+            PhishingTarget.user_id == user.id,
+        ).first()
+        if target and target.outcome in ("pending", "ignored"):
+            target.outcome = "reported"
+            target.action_at = now
+            if target.sent_at:
+                target.time_to_action_seconds = (now - target.sent_at).total_seconds()
+            target.xp_delta = reward["xp_awarded"]
+            target.risk_delta = -reward["risk_reduction"]
 
     # Atualizar o colaborador: XP, risco humano e medalhas
     user.xp_points = (user.xp_points or 0) + reward["xp_awarded"]
@@ -1425,6 +1703,13 @@ def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
 
     db.commit()
 
+    if campaign:
+        message = "Obrigado por reportar! Era uma simulação de phishing do SOCHAI — bem apanhado."
+    elif linked_incident_id:
+        message = "Obrigado por reportar! Este email gerou um incidente no SOCHAI."
+    else:
+        message = "Obrigado por reportar! O SOCHAI vai analisar o email."
+
     return {
         "report_id": report_id,
         "triage": triage,
@@ -1434,11 +1719,11 @@ def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
         "new_xp_total": user.xp_points,
         "new_badges": new_badges,
         "incident_created": linked_incident_id,
-        "message": (
-            "Obrigado por reportar! Este email gerou um incidente no SOCHAI."
-            if linked_incident_id else
-            "Obrigado por reportar! O SOCHAI vai analisar o email."
-        ),
+        "is_simulation": campaign is not None,
+        # A lista de quem clicou fica só no endpoint de exposição (analista):
+        # esta resposta também é mostrada ao colaborador no portal.
+        "linked_campaign_id": campaign.campaign_id if campaign else None,
+        "message": message,
     }
 
 
@@ -1446,28 +1731,281 @@ def report_phishing(payload: PhishingReportIn, db: Session = Depends(get_db)):
 def list_phishing_reports(
     verdict: Optional[str] = None,
     reporter_id: Optional[int] = None,
+    reviewed: Optional[bool] = None,
     limit: int = 50,
     db: Session = Depends(get_db),
 ):
-    """Lista os reportes de phishing (fila de triagem para o analista SOCHAI)."""
+    """
+    Lista os reportes de phishing (fila de triagem para o analista SOCHAI).
+    reviewed=false devolve só os que ainda aguardam confirmação do analista.
+    """
     q = db.query(PhishingReport)
     if verdict:
         q = q.filter(PhishingReport.verdict == verdict)
     if reporter_id:
         q = q.filter(PhishingReport.reporter_id == reporter_id)
+    if reviewed is True:
+        q = q.filter(PhishingReport.reviewed_at.isnot(None))
+    elif reviewed is False:
+        q = q.filter(PhishingReport.reviewed_at.is_(None))
     reports = q.order_by(PhishingReport.created_at.desc()).limit(limit).all()
     return [{
         "report_id": r.report_id,
         "reporter": r.reporter_username,
         "sender": r.sender,
         "subject": r.subject,
+        "body_snippet": r.body_snippet,
+        "urls": r.urls or [],
+        "has_attachment": r.has_attachment,
         "verdict": r.verdict,
         "threat_score": r.threat_score,
         "is_simulation": r.is_simulation,
         "linked_incident_id": r.linked_incident_id,
+        "linked_campaign_id": r.linked_campaign_id,
         "xp_awarded": r.xp_awarded,
         "created_at": r.created_at.isoformat() if r.created_at else None,
+        "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
+        "reviewed_by": r.reviewed_by,
+        "vt_results": r.vt_results,
+        "vt_checked_at": r.vt_checked_at.isoformat() if r.vt_checked_at else None,
+        "email_analysis": r.email_analysis,
+        "triage_verdict": r.triage_verdict,
     } for r in reports]
+
+
+@app.get("/api/phishing/reports/triage-quality", tags=["Phishing Report"])
+def phishing_triage_quality(db: Session = Depends(get_db)):
+    """
+    Compara a qualidade da triagem automática entre reportes com o original do email
+    e reportes manuais, usando o veredicto do analista como referência: casos indecisos,
+    falsos alarmes, ameaças falhadas, acerto e tempo até ao veredicto (com testes
+    de Fisher e Mann-Whitney). Ver analise_triagem.py para as definições.
+    """
+    rows = [{
+        "com_original": bool(r.email_analysis),
+        "triage_verdict": r.triage_verdict,
+        "final_verdict": r.verdict,
+        "threat_score": r.threat_score,
+        "created_at": r.created_at,
+        "first_reviewed_at": r.first_reviewed_at,
+    } for r in db.query(PhishingReport).all()]
+    return analise_triagem.comparar(rows)
+
+
+# ── VirusTotal: reputação do remetente e dos URLs de um reporte ──────────────
+# A API gratuita permite 4 pedidos/minuto — por isso limita-se o nº de indicadores
+# por verificação e guarda-se o resultado no reporte.
+VT_MAX_INDICATORS = 4
+_VT_LEVEL_ORDER = {"MALICIOSO": 3, "SUSPEITO": 2, "LIMPO": 1, "DESCONHECIDO": 0, "ERRO": 0}
+
+
+def _vt_level(stats: Dict[str, int]) -> str:
+    """Mesmos limiares do virustotal_checker do pipeline LLM (tools.py)."""
+    malicious = stats.get("malicious", 0)
+    suspicious = stats.get("suspicious", 0)
+    if malicious > 5:
+        return "MALICIOSO"
+    if malicious > 0 or suspicious > 3:
+        return "SUSPEITO"
+    return "LIMPO"
+
+
+_DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def _email_domain(value: str) -> Optional[str]:
+    if "@" not in value:
+        return None
+    dom = value.rsplit("@", 1)[-1].strip("<>()[] ").lower()
+    return dom if _DOMAIN_RE.match(dom) else None
+
+
+def _classify_indicator(value: str) -> Optional[Dict[str, str]]:
+    """
+    O campo "URLs" é preenchido à mão pelo colaborador e traz por vezes emails,
+    telefones ou texto. Só URLs e domínios são enviados ao VirusTotal.
+    """
+    v = (value or "").strip()
+    if not v:
+        return None
+    if re.match(r"^https?://", v, re.I):
+        return {"type": "url", "value": v}
+    dom = _email_domain(v)
+    if dom:
+        return {"type": "domain", "value": dom}
+    host = v.split("/", 1)[0].lower()
+    if _DOMAIN_RE.match(host):
+        # "site.pt/login" sem esquema: se tiver caminho é URL, senão é domínio
+        return {"type": "url", "value": f"http://{v}"} if "/" in v else {"type": "domain", "value": host}
+    return None
+
+
+def _vt_indicators(sender: Optional[str], urls: List[str],
+                   analysis: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    """
+    Indicadores a verificar, por ordem de prioridade (sem repetidos). Quem chama aplica
+    VT_MAX_INDICATORS. Sem o original do email: domínio do remetente e URLs.
+    Com o original: anexos (hash) → domínio → 1.º URL → IP de origem → restantes URLs,
+    para que os 4 pedidos da API gratuita cubram tipos diferentes de indicador.
+    """
+    out: List[Dict[str, str]] = []
+    seen = set()
+
+    def _add(ind: Optional[Dict[str, str]]) -> None:
+        if ind and (ind["type"], ind["value"].lower()) not in seen:
+            seen.add((ind["type"], ind["value"].lower()))
+            out.append(ind)
+
+    url_inds = [i for i in (_classify_indicator(u) for u in urls or []) if i]
+    analysis = analysis or {}
+    for a in analysis.get("attachments") or []:
+        if not a.get("inline") and a.get("sha256"):
+            _add({"type": "file", "value": a["sha256"], "name": a.get("filename", "")})
+    dom = _email_domain(sender or "")
+    _add({"type": "domain", "value": dom} if dom else None)
+    if analysis:
+        for i in url_inds[:1]:
+            _add(i)
+        ip = (analysis.get("headers") or {}).get("origin_ip")
+        _add({"type": "ip", "value": ip} if ip else None)
+    for i in url_inds:
+        _add(i)
+    return out
+
+
+def _vt_ignored(urls: List[str]) -> List[str]:
+    """Valores do campo URLs que não são URL nem domínio (ex.: telefones) — não vão ao VirusTotal."""
+    return [u.strip() for u in (urls or []) if (u or "").strip() and not _classify_indicator(u)]
+
+
+async def _vt_check(indicators: List[Dict[str, str]]) -> List[Dict[str, Any]]:
+    """Consulta o VirusTotal (só leitura — não submete nada para análise)."""
+    import vt  # import local: a API arranca mesmo sem vt-py instalado
+
+    results = []
+    async with vt.Client(config.VIRUSTOTAL_API_KEY) as client:
+        for ind in indicators:
+            kind, value = ind["type"], ind["value"]
+            if kind == "url":
+                path = f"/urls/{vt.url_id(value)}"
+                gui = f"https://www.virustotal.com/gui/url/{vt.url_id(value)}"
+            elif kind == "file":
+                # Só o hash: o anexo em si nunca é enviado ao VirusTotal
+                path = f"/files/{value}"
+                gui = f"https://www.virustotal.com/gui/file/{value}"
+            elif kind == "ip":
+                path = f"/ip_addresses/{value}"
+                gui = f"https://www.virustotal.com/gui/ip-address/{value}"
+            else:
+                path = f"/domains/{value}"
+                gui = f"https://www.virustotal.com/gui/domain/{value}"
+            item: Dict[str, Any] = {"type": kind, "value": value, "link": gui}
+            if ind.get("name"):
+                item["name"] = ind["name"]
+            try:
+                obj = await client.get_object_async(path)
+                stats = dict(obj.last_analysis_stats or {})
+                item.update({
+                    "level": _vt_level(stats),
+                    "malicious": stats.get("malicious", 0),
+                    "suspicious": stats.get("suspicious", 0),
+                    "total": sum(stats.values()),
+                })
+            except vt.APIError as e:
+                if e.code == "NotFoundError":
+                    item.update({"level": "DESCONHECIDO",
+                                 "note": ("Ficheiro nunca visto no VirusTotal (o anexo não foi enviado)"
+                                          if kind == "file" else "Nunca analisado no VirusTotal")})
+                elif e.code in ("QuotaExceededError", "TooManyRequestsError"):
+                    item.update({"level": "ERRO",
+                                 "note": "Quota do VirusTotal esgotada — tente daqui a 1 minuto"})
+                elif e.code == "WrongCredentialsError":
+                    raise HTTPException(502, "VIRUSTOTAL_API_KEY inválida")
+                else:
+                    item.update({"level": "ERRO", "note": f"{e.code}: {e.message}"})
+            results.append(item)
+    return results
+
+
+@app.post("/api/phishing/reports/{report_id}/virustotal", tags=["Phishing Report"])
+async def report_virustotal(report_id: str, db: Session = Depends(get_db)):
+    """
+    Verifica no VirusTotal a reputação do domínio do remetente e dos URLs reportados
+    e, se o colaborador carregou o original do email, dos anexos (por hash) e do IP de origem.
+    Apoia a decisão do analista — não altera o veredicto. O resultado fica guardado
+    no reporte (vt_results) para não repetir pedidos.
+    """
+    if not config.VIRUSTOTAL_API_KEY:
+        raise HTTPException(503, "VirusTotal não configurado (VIRUSTOTAL_API_KEY em falta no .env)")
+    rpt = db.query(PhishingReport).filter(PhishingReport.report_id == report_id).first()
+    if not rpt:
+        raise HTTPException(404, "Reporte não encontrado")
+
+    all_indicators = _vt_indicators(rpt.sender, rpt.urls or [], rpt.email_analysis)
+    indicators = all_indicators[:VT_MAX_INDICATORS]
+    if not indicators:
+        raise HTTPException(422, "O reporte não tem domínio de remetente nem URLs para verificar")
+
+    results = await _vt_check(indicators)
+    worst = max(results, key=lambda r: _VT_LEVEL_ORDER.get(r["level"], 0))["level"]
+    rpt.vt_results = results
+    rpt.vt_checked_at = datetime.utcnow()
+    db.commit()
+    return {
+        "report_id": report_id,
+        "overall": worst,
+        "results": results,
+        "skipped": len(all_indicators) - len(indicators),
+        "ignored": _vt_ignored(rpt.urls or []),
+        "checked_at": rpt.vt_checked_at.isoformat(),
+    }
+
+
+@app.get("/api/phishing/reports/{report_id}/exposure", tags=["Phishing Report"])
+def report_exposure(report_id: str, db: Session = Depends(get_db)):
+    """
+    Exposição associada a um reporte: que colaboradores clicaram na mesma isca,
+    e se o fizeram antes ou depois do reporte. Só há dados de cliques para
+    simulações do SOCHAI; para emails reais não existe telemetria de cliques.
+    """
+    rpt = db.query(PhishingReport).filter(PhishingReport.report_id == report_id).first()
+    if not rpt:
+        raise HTTPException(404, "Reporte não encontrado")
+
+    campaign = None
+    if rpt.linked_campaign_id:
+        campaign = db.query(PhishingCampaign).filter(
+            PhishingCampaign.campaign_id == rpt.linked_campaign_id
+        ).first()
+    else:
+        # Reportes anteriores a esta correlação: tentar agora e guardar a ligação
+        campaign = _match_campaign(db, rpt.sender, rpt.urls or [])
+        if campaign:
+            rpt.linked_campaign_id = campaign.campaign_id
+            rpt.is_simulation = True
+            db.commit()
+
+    base = {
+        "report_id": rpt.report_id,
+        "reporter": rpt.reporter_username,
+        "reported_at": rpt.created_at.isoformat() if rpt.created_at else None,
+    }
+    if not campaign:
+        return {
+            **base,
+            "is_simulation": False,
+            "exposure": None,
+            "note": (
+                "O email não corresponde a nenhuma campanha de simulação. "
+                "Para emails reais, os cliques só se sabem cruzando as URLs "
+                "reportadas com logs de proxy/DNS/EDR."
+            ),
+        }
+    return {
+        **base,
+        "is_simulation": True,
+        "exposure": _campaign_exposure(campaign, rpt.created_at),
+    }
 
 
 @app.patch("/api/phishing/reports/{report_id}/review", tags=["Phishing Report"])
@@ -1479,22 +2017,62 @@ def review_phishing_report(
     Ajusta a recompensa do colaborador conforme a confirmação
     (ex.: apanhar uma simulação real do SOCHAI é especialmente valorizado).
     """
+    if payload.verdict not in ("malicious", "simulated", "benign"):
+        raise HTTPException(422, "verdict deve ser malicious, simulated ou benign")
+    is_simulation = payload.is_simulation or payload.verdict == "simulated"
+    verdict = "simulated" if is_simulation else payload.verdict
+
     rpt = db.query(PhishingReport).filter(
         PhishingReport.report_id == report_id
     ).first()
     if not rpt:
         raise HTTPException(404, "Reporte não encontrado")
 
-    rpt.verdict = payload.verdict
-    rpt.is_simulation = payload.is_simulation
+    rpt.verdict = verdict
+    rpt.is_simulation = is_simulation
     rpt.reviewed_at = datetime.utcnow()
+    if rpt.first_reviewed_at is None:
+        rpt.first_reviewed_at = rpt.reviewed_at
+    rpt.reviewed_by = payload.reviewer_username
+
+    # Confirmado como phishing real e ainda sem incidente (ex.: triagem deu "pending"):
+    # abrir o incidente para que o caso entre no pipeline do SOC.
+    incident_created = None
+    incident_closed = None
+    if verdict == "malicious" and not rpt.linked_incident_id:
+        incident_created = f"INC-{datetime.now().strftime('%Y%m%d%H%M%S')}-{str(uuid.uuid4())[:6]}"
+        db.add(Incident(
+            incident_id=incident_created,
+            title=f"Phishing confirmado pelo analista — {(rpt.sender or '')[:60]}",
+            description=(rpt.body_snippet or rpt.subject or "")[:500],
+            severity="MEDIA",
+            status="open",
+            alert_data={
+                "type": "phishing",
+                "source": "colaborador_report",
+                "sender": rpt.sender,
+                "urls": rpt.urls or [],
+                "report_id": rpt.report_id,
+                "confirmed_by": payload.reviewer_username,
+            },
+            ml_score=(rpt.threat_score or 0) / 100.0,
+            hitl_required=False,  # já foi confirmado por um humano
+        ))
+        rpt.linked_incident_id = incident_created
+    elif verdict in ("benign", "simulated") and rpt.linked_incident_id:
+        # Falso positivo da triagem automática: fechar o incidente que ela abriu
+        inc = db.query(Incident).filter(
+            Incident.incident_id == rpt.linked_incident_id
+        ).first()
+        if inc and inc.status == "open":
+            inc.status = "closed"
+            incident_closed = inc.incident_id
 
     # Reajustar recompensa face ao veredicto confirmado pelo analista
     user = db.query(User).filter(User.id == rpt.reporter_id).first()
     extra_xp = 0
     if user:
-        target = "simulated" if payload.is_simulation else payload.verdict
-        reward = gamification_engine.reward_for_report(target, user.risk_score or 50.0)
+        reward = gamification_engine.reward_for_report(verdict, user.risk_score or 50.0)
         extra_xp = max(0, reward["xp_awarded"] - (rpt.xp_awarded or 0))
         if extra_xp:
             user.xp_points = (user.xp_points or 0) + extra_xp
@@ -1504,9 +2082,12 @@ def review_phishing_report(
     db.commit()
     return {
         "report_id": report_id,
-        "confirmed_verdict": payload.verdict,
-        "is_simulation": payload.is_simulation,
+        "confirmed_verdict": verdict,
+        "is_simulation": is_simulation,
+        "reviewed_by": payload.reviewer_username,
         "extra_xp_awarded": extra_xp,
+        "incident_created": incident_created,
+        "incident_closed": incident_closed,
     }
 
 
@@ -1544,14 +2125,18 @@ def launch_campaign(payload: CampaignIn, db: Session = Depends(get_db)):
     else:
         targets = db.query(User).filter(User.role == "employee").all()
 
+    links: Dict[str, str] = {}
     for u in targets:
+        token = _novo_click_token()
         db.add(PhishingTarget(
             campaign_id=campaign.id,
             user_id=u.id,
             username=u.username,
             department=u.department,
             outcome="pending",
+            click_token=token,
         ))
+        links[u.username] = _url_simulacao(token)
 
     db.commit()
     return {
@@ -1562,6 +2147,7 @@ def launch_campaign(payload: CampaignIn, db: Session = Depends(get_db)):
         "targets": len(targets),
         "status": "active",
         "message": f"Campanha lançada para {len(targets)} colaborador(es).",
+        "links_simulacao": links,
     }
 
 
@@ -1623,6 +2209,95 @@ def record_outcome(campaign_id: str, payload: OutcomeIn, db: Session = Depends(g
     if reward["needs_teachable_moment"]:
         resp["teachable_moment"] = campaign.teachable_moment
     return resp
+
+
+def _pagina_simulacao(titulo: str, corpo_html: str) -> str:
+    """Página de destino pública da simulação — HTML autónomo, sem login.
+    Tom sempre educativo e tranquilizador: nunca "FALHASTE", nunca stress."""
+    return f"""<!DOCTYPE html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{titulo} — SOCHAI</title>
+<style>
+  body {{ font-family: -apple-system, Segoe UI, Arial, sans-serif; background: #0f1623;
+         color: #e6ecf5; margin: 0; padding: 40px 16px; display: flex;
+         justify-content: center; }}
+  .card {{ max-width: 560px; background: #16213a; border: 1px solid #22304d;
+          border-radius: 12px; padding: 32px; }}
+  h1 {{ font-size: 22px; margin-top: 0; }}
+  .badge {{ display: inline-block; background: #1f3a2f; color: #6fe3a6;
+           border-radius: 999px; padding: 4px 14px; font-size: 13px;
+           font-weight: 600; margin-bottom: 16px; }}
+  p {{ line-height: 1.55; font-size: 15px; }}
+  .licao {{ background: #1a2740; border-left: 4px solid #4c8bf5; border-radius: 6px;
+           padding: 14px 16px; margin: 20px 0; }}
+  .rodape {{ margin-top: 24px; font-size: 13px; color: #8ea0c0; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">🧪 Simulação de formação — SOCHAI</span>
+    {corpo_html}
+    <p class="rodape">Nenhum dado real foi pedido, recolhido ou enviado nesta página.
+    Isto faz parte do programa de sensibilização para a cibersegurança — não há
+    qualquer consequência profissional associada a este clique.</p>
+  </div>
+</body>
+</html>"""
+
+
+@app.get("/simulacao/{token}", tags=["Phishing Simulation"], response_class=HTMLResponse)
+def pagina_simulacao(token: str, db: Session = Depends(get_db)):
+    """
+    Página de destino pública do link-isca (sem login — é para onde aponta o
+    link enviado ao colaborador). Mostra sempre o momento formativo, nunca uma
+    página de erro ou de "falhaste": o objetivo é ensinar, não envergonhar.
+    Idempotente — revisitar o link não volta a penalizar o Risk Score.
+    """
+    target = db.query(PhishingTarget).filter(PhishingTarget.click_token == token).first()
+    if not target:
+        return HTMLResponse(_pagina_simulacao(
+            "Link inválido",
+            "<h1>Este link já não está ativo</h1>"
+            "<p>Pode já ter expirado ou pertencer a uma simulação antiga. "
+            "Se achas que isto é um erro, contacta o SOCHAI.</p>",
+        ), status_code=404)
+
+    campaign = db.query(PhishingCampaign).filter(PhishingCampaign.id == target.campaign_id).first()
+    user = db.query(User).filter(User.id == target.user_id).first()
+
+    if target.outcome == "pending" and user:
+        reward = gamification_engine.reward_for_outcome("clicked", user.risk_score or 50.0)
+        now = datetime.utcnow()
+        target.outcome = "clicked"
+        target.action_at = now
+        if target.sent_at:
+            target.time_to_action_seconds = (now - target.sent_at).total_seconds()
+        target.xp_delta = reward["xp_delta"]
+        target.risk_delta = reward["risk_delta"]
+        _old_risk = user.risk_score or 50.0
+        user.risk_score = reward["new_risk_score"]
+        _log_risk_event(db, user, "phishing_sim", "clicked", campaign.difficulty if campaign else None,
+                        None, _old_risk)
+        db.commit()
+
+    licao = (campaign.teachable_moment if campaign else None) or (
+        "Este era um email de simulação. Antes de clicar num link ou introduzir "
+        "credenciais, confirma sempre o remetente e o domínio do link."
+    )
+    corpo = (
+        "<h1>Isto era uma simulação 🎯</h1>"
+        "<p>Clicaste num link de teste enviado pelo SOCHAI como parte da formação "
+        "em cibersegurança. Não é um erro grave — é exatamente para isto que a "
+        "simulação serve: treinar o reflexo antes de um ataque real acontecer.</p>"
+        f'<div class="licao"><strong>O que podias ter reparado:</strong><br>{licao}</div>'
+        "<p>Da próxima vez que tiveres dúvidas sobre um email, usa o botão "
+        "<strong>Reportar Email</strong> no portal — reportar é sempre a ação premiada, "
+        "mesmo que o email afinal seja inofensivo.</p>"
+    )
+    return HTMLResponse(_pagina_simulacao("Momento formativo", corpo))
 
 
 @app.get("/api/phishing/campaigns", tags=["Phishing Simulation"])
@@ -1701,8 +2376,24 @@ def gamification_history(db: Session = Depends(get_db)):
 
 
 @app.get("/api/gamification/leaderboard", tags=["Gamificação"])
-def leaderboard(db: Session = Depends(get_db)):
-    users = [_user_to_dict(u) for u in db.query(User).all()]
+def leaderboard(for_user_id: Optional[int] = None, db: Session = Depends(get_db)):
+    """Com `for_user_id`, só devolve os utilizadores do mesmo grupo. Se for participante do
+    estudo do TFM, o grupo é UC ou TI (só os 10 participantes desse grupo); caso contrário,
+    os utilizadores do mesmo role que também estão fora do estudo."""
+    q = db.query(User)
+    if for_user_id is not None:
+        me = db.query(User).filter(User.id == for_user_id).first()
+        if not me:
+            raise HTTPException(404, "Utilizador não encontrado")
+        import estudo_tfm
+        grupo = next((p["grupo"] for p in estudo_tfm.PARTICIPANTES if p["handle"] == me.username), None)
+        if grupo:
+            q = q.filter(User.username.in_([p["handle"] for p in estudo_tfm.PARTICIPANTES if p["grupo"] == grupo]))
+        else:
+            # Fora do estudo: só os outros utilizadores fora do estudo (sem UC nem TI).
+            q = q.filter(User.role == me.role,
+                         ~User.username.in_([p["handle"] for p in estudo_tfm.PARTICIPANTES]))
+    users = [_user_to_dict(u) for u in q.all()]
     return gamification_engine.leaderboard_from_users(users)
 
 
@@ -1865,6 +2556,221 @@ def analytics_overview(db: Session = Depends(get_db)):
 
 
 # ================================================================== #
+# Snapshots de métricas — linha de base (T0) e histórico de medições
+# ================================================================== #
+
+def _current_summary(db: Session) -> Dict:
+    return metrics_snapshot.build_summary(
+        db,
+        kpis=_compute_kpis(db),
+        hitl=hitl_manager.stats(),
+        soar=soar_executor.summary(),
+    )
+
+
+def _get_snapshot_or_404(db: Session, snapshot_id: str) -> MetricSnapshot:
+    snap = db.query(MetricSnapshot).filter(
+        MetricSnapshot.snapshot_id == snapshot_id
+    ).first()
+    if not snap:
+        raise HTTPException(404, f"Snapshot '{snapshot_id}' não encontrado")
+    return snap
+
+
+def _resolve_payload(db: Session, ref: str) -> Dict:
+    """'current' = estado ao vivo; 'baseline' = linha de base ativa; caso
+    contrário trata-se do id de um snapshot gravado."""
+    if ref == "current":
+        return _current_summary(db)
+    if ref == "baseline":
+        snap = db.query(MetricSnapshot).filter(MetricSnapshot.kind == "baseline").first()
+        if not snap:
+            raise HTTPException(404, "Ainda não foi fixada uma linha de base")
+        return snap.payload or {}
+    return _get_snapshot_or_404(db, ref).payload or {}
+
+
+@app.get("/api/analytics/summary", tags=["Analytics"])
+def analytics_summary(db: Session = Depends(get_db)):
+    """Resumo consolidado e ao vivo de todas as métricas da plataforma."""
+    return _current_summary(db)
+
+
+@app.post("/api/snapshots", tags=["Snapshots"])
+def create_snapshot(payload: SnapshotIn, db: Session = Depends(get_db)):
+    """Fixa o estado atual de todas as métricas como linha de base ou medição."""
+    if payload.kind not in ("baseline", "medicao"):
+        raise HTTPException(400, "kind tem de ser 'baseline' ou 'medicao'")
+    snap = metrics_snapshot.persist(
+        db, _current_summary(db),
+        label=payload.label, notes=payload.notes or "",
+        kind=payload.kind, created_by=payload.created_by,
+    )
+    return metrics_snapshot.snapshot_to_dict(snap, include_payload=True)
+
+
+@app.post("/api/snapshots/t0", tags=["Snapshots"])
+def start_t0(db: Session = Depends(get_db)):
+    """
+    Momento T0 (linha de base): repõe o HRS de todos os colaboradores no valor
+    padrão (HRS_BASELINE = 50.0) e fixa esse estado como a linha de base ativa.
+    """
+    users = db.query(User).all()
+    for u in users:
+        old = u.risk_score or 0.0
+        u.risk_score = HRS_BASELINE
+        db.add(RiskEvent(
+            user_id=u.id, username=u.username, event_type="baseline",
+            detail="Momento T0 (linha de base)", risk_score=HRS_BASELINE,
+            risk_delta=round(HRS_BASELINE - old, 2), xp_total=u.xp_points or 0,
+        ))
+    db.commit()
+    snap = metrics_snapshot.persist(
+        db, _current_summary(db),
+        label="Momento T0 (Linha de Base)",
+        notes=f"Ponto de partida: todos os utilizadores com HRS padrão de {HRS_BASELINE:.1f}.",
+        kind="baseline",
+    )
+    return {
+        "utilizadores_repostos": len(users),
+        "hrs_baseline": HRS_BASELINE,
+        "snapshot": metrics_snapshot.snapshot_to_dict(snap),
+    }
+
+
+@app.get("/api/snapshots", tags=["Snapshots"])
+def list_snapshots(
+    kind: Optional[str] = None,
+    include_auto: bool = True,
+    limit: Optional[int] = None,
+    db: Session = Depends(get_db),
+):
+    """
+    Série cronológica das capturas gravadas (sem os payloads).
+
+    `include_auto=false` deixa de fora as capturas do pipeline, para quando só
+    interessam a linha de base e as medições pedidas à mão. `limit` devolve as
+    N mais recentes — mas sempre em ordem cronológica, para a série continuar
+    a ser desenhável tal como vem.
+    """
+    q = db.query(MetricSnapshot)
+    if kind:
+        q = q.filter(MetricSnapshot.kind == kind)
+    elif not include_auto:
+        q = q.filter(MetricSnapshot.kind != "auto")
+
+    if limit:
+        rows = q.order_by(
+            MetricSnapshot.created_at.desc(), MetricSnapshot.id.desc()
+        ).limit(limit).all()[::-1]
+    else:
+        rows = q.order_by(MetricSnapshot.created_at, MetricSnapshot.id).all()
+    return [metrics_snapshot.snapshot_to_dict(s) for s in rows]
+
+
+@app.get("/api/snapshots/compare", tags=["Snapshots"])
+def compare_snapshots(
+    base: str = "baseline",
+    target: str = "current",
+    db: Session = Depends(get_db),
+):
+    """
+    Compara dois momentos métrica a métrica. `base` e `target` aceitam um
+    snapshot_id, 'baseline' (linha de base ativa) ou 'current' (estado ao vivo).
+    """
+    return metrics_snapshot.compare(
+        _resolve_payload(db, base), _resolve_payload(db, target)
+    )
+
+
+@app.get("/api/snapshots/{snapshot_id}", tags=["Snapshots"])
+def get_snapshot(snapshot_id: str, db: Session = Depends(get_db)):
+    return metrics_snapshot.snapshot_to_dict(
+        _get_snapshot_or_404(db, snapshot_id), include_payload=True
+    )
+
+
+@app.put("/api/snapshots/{snapshot_id}", tags=["Snapshots"])
+def update_snapshot(snapshot_id: str, payload: SnapshotUpdateIn,
+                    db: Session = Depends(get_db)):
+    """Renomeia, anota ou promove/despromove um snapshot a linha de base."""
+    snap = _get_snapshot_or_404(db, snapshot_id)
+    if payload.label is not None:
+        snap.label = payload.label.strip() or snap.label
+    if payload.notes is not None:
+        snap.notes = payload.notes.strip()
+    if payload.kind is not None:
+        if payload.kind not in metrics_snapshot.KINDS:
+            raise HTTPException(400, f"kind tem de ser um de {metrics_snapshot.KINDS}")
+        if payload.kind == "baseline":
+            for prev in db.query(MetricSnapshot).filter(
+                MetricSnapshot.kind == "baseline", MetricSnapshot.id != snap.id
+            ).all():
+                prev.kind = "medicao"
+        snap.kind = payload.kind
+    db.commit()
+    db.refresh(snap)
+    return metrics_snapshot.snapshot_to_dict(snap)
+
+
+@app.delete("/api/snapshots/{snapshot_id}", tags=["Snapshots"])
+def delete_snapshot(snapshot_id: str, db: Session = Depends(get_db)):
+    snap = _get_snapshot_or_404(db, snapshot_id)
+    db.delete(snap)
+    db.commit()
+    return {"deleted": snapshot_id}
+
+
+# ================================================================== #
+# Ensaios — repor ao ponto zero e guardar/retomar corridas de cenários
+# ================================================================== #
+
+class EnsaioIn(BaseModel):
+    name: str
+    notes: Optional[str] = ""
+
+
+@app.post("/api/ensaios/reset", tags=["Ensaios"])
+def reset_ensaio(db: Session = Depends(get_db)):
+    """Apaga o resultado das simulações, repõe utilizadores e fixa um novo T0."""
+    removed = ensaios.reset_to_zero(db)
+    t0 = start_t0(db)
+    return {"removido": removed, "t0": t0["snapshot"]}
+
+
+@app.get("/api/ensaios", tags=["Ensaios"])
+def list_ensaios():
+    return ensaios.list_all()
+
+
+@app.post("/api/ensaios", tags=["Ensaios"])
+def save_ensaio(payload: EnsaioIn, db: Session = Depends(get_db)):
+    try:
+        return ensaios.save(db, payload.name, payload.notes or "")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/ensaios/{ensaio_id}/load", tags=["Ensaios"])
+def load_ensaio(ensaio_id: str):
+    try:
+        return ensaios.load(ensaio_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@app.delete("/api/ensaios/{ensaio_id}", tags=["Ensaios"])
+def delete_ensaio(ensaio_id: str):
+    try:
+        ensaios.delete(ensaio_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"deleted": ensaio_id}
+
+
+# ================================================================== #
 # Helper converters
 # ================================================================== #
 
@@ -1965,6 +2871,7 @@ def _user_to_dict(u: User) -> Dict:
         "full_name": u.full_name,
         "role": u.role,
         "department": u.department,
+        "grupo": u.grupo,
         "level": u.level or 1,
         "xp_points": u.xp_points or 0,
         "total_missions": u.total_missions or 0,

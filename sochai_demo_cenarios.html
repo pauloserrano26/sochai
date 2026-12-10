@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="pt">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>SOCHAI Demo de Cenários</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Fraunces:opsz,wght@9..144,600&display=swap">
+<style>
+/* Layout: consola de triagem em duas colunas (lista de incidentes | detalhe), empilhada em ecrãs estreitos. */
+:root {
+  --bg: #f3f5f6; --surface: #ffffff; --surface-2: #e9eef0; --fg: #14232b; --muted: #5a6b74;
+  --line: #d3dde1; --accent: #0b6e7f; --accent-fg: #ffffff;
+  --crit: #b4232f; --high: #b45309; --med: #1d5fa8; --ok: #17803d;
+  --crit-bg: #fbe7e9; --high-bg: #fbeedb; --med-bg: #e3eefb; --ok-bg: #e0f3e7;
+  --font-display: "Fraunces", Georgia, serif;
+  --font-body: "IBM Plex Sans", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #0e171c; --surface: #15222a; --surface-2: #1c2d37; --fg: #e4edf0; --muted: #8fa3ad;
+  --line: #28404c; --accent: #4cc3d6; --accent-fg: #06222a;
+  --crit: #ff7b86; --high: #f2a65a; --med: #7db4f2; --ok: #5fd08a;
+  --crit-bg: #3a1a20; --high-bg: #38280f; --med-bg: #16293f; --ok-bg: #12301f; color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg: #0e171c; --surface: #15222a; --surface-2: #1c2d37; --fg: #e4edf0; --muted: #8fa3ad;
+  --line: #28404c; --accent: #4cc3d6; --accent-fg: #06222a;
+  --crit: #ff7b86; --high: #f2a65a; --med: #7db4f2; --ok: #5fd08a;
+  --crit-bg: #3a1a20; --high-bg: #38280f; --med-bg: #16293f; --ok-bg: #12301f; color-scheme: dark; }
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font-family: var(--font-body); font-size: 15px; line-height: 1.5; padding-inline: 16px; padding-block: 20px 48px; }
+.wrap { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; }
+h1 { font-family: var(--font-display); font-size: clamp(1.6rem, 4vw, 2.2rem); line-height: 1.15; }
+h2 { font-size: 1.05rem; font-weight: 600; }
+h3 { font-size: .78rem; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+p { margin: 0; }
+button { font: inherit; color: inherit; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mono { font-family: var(--font-mono); font-size: .86em; }
+
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: flex-end; justify-content: space-between; }
+header p { color: var(--muted); max-width: 62ch; margin-top: 6px; }
+.notice { font-family: var(--font-mono); font-size: .78rem; color: var(--muted); border: 1px dashed var(--line); border-radius: 4px; padding: 6px 10px; }
+
+.scn { display: flex; flex-wrap: wrap; gap: 8px; }
+.scn button { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px; text-align: left; }
+.scn button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.scn small { display: block; font-family: var(--font-mono); font-size: .72rem; opacity: .8; }
+.scn-desc { color: var(--muted); max-width: 80ch; }
+
+.stats { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; border-block: 1px solid var(--line); padding-block: 10px; }
+.stats .nums { display: flex; flex-wrap: wrap; gap: 4px 20px; font-variant-numeric: tabular-nums; }
+.stats b { font-family: var(--font-mono); font-weight: 500; }
+.link { background: none; border: 0; color: var(--accent); text-decoration: underline; padding: 4px 0; }
+
+.main { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 820px) { .main { grid-template-columns: minmax(0, 1fr); } }
+
+.list { display: flex; flex-direction: column; gap: 6px; }
+.item { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; align-items: center; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; text-align: left; width: 100%; border-left-width: 4px; }
+.item[aria-current="true"] { background: var(--surface-2); outline: 2px solid var(--accent); outline-offset: -2px; }
+.item .n { font-family: var(--font-mono); color: var(--muted); }
+.item .t { font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+.item .st { font-family: var(--font-mono); font-size: .72rem; color: var(--muted); }
+.item.done .st { color: var(--ok); }
+.sev-CRITICA { border-left-color: var(--crit); } .sev-ALTA { border-left-color: var(--high); } .sev-MEDIA { border-left-color: var(--med); }
+
+.pill { display: inline-block; font-family: var(--font-mono); font-size: .72rem; padding: 2px 8px; border-radius: 3px; letter-spacing: .04em; }
+.pill.CRITICA { background: var(--crit-bg); color: var(--crit); }
+.pill.ALTA { background: var(--high-bg); color: var(--high); }
+.pill.MEDIA { background: var(--med-bg); color: var(--med); }
+.pill.tag { background: var(--surface-2); color: var(--muted); }
+
+.detail { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 20px; display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.detail-head { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.detail-head h2 { font-family: var(--font-display); font-size: 1.4rem; flex: 1 1 14rem; }
+.sec { display: flex; flex-direction: column; gap: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+.hitl { background: var(--high-bg); color: var(--fg); border-radius: 4px; padding: 10px 12px; }
+
+.decide { display: flex; flex-wrap: wrap; gap: 8px; }
+.decide button { flex: 1 1 10rem; background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; font-weight: 500; }
+.decide button:hover { border-color: var(--accent); }
+.decide button[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+.result { border-radius: 4px; padding: 12px; background: var(--surface-2); display: flex; flex-direction: column; gap: 8px; }
+.result.match { background: var(--ok-bg); }
+.result ul { margin: 0; padding-left: 1.2em; }
+.result li { font-family: var(--font-mono); font-size: .84rem; }
+.nav { display: flex; justify-content: space-between; gap: 8px; }
+.nav button { background: none; border: 1px solid var(--line); border-radius: 4px; padding: 6px 12px; }
+.nav button:disabled { opacity: .4; cursor: default; }
+
+.summary { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.summary pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: .82rem; background: var(--surface-2); padding: 10px; border-radius: 4px; }
+.btn { align-self: flex-start; background: var(--accent); color: var(--accent-fg); border: 0; border-radius: 4px; padding: 8px 14px; font-weight: 500; }
+footer { color: var(--muted); font-size: .85rem; }
+@media (prefers-reduced-motion: no-preference) { .item, .decide button, .scn button { transition: background .15s, border-color .15s; } }
+</style>
+<style>html{color-scheme:light}body{margin:0}img{max-width:100%}[hidden]{display:none!important}</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <div>
+      <h1>SOCHAI · Demonstração de cenários</h1>
+      <p>Escolha um cenário de ataque, reveja cada incidente como analista e decida: verdadeiro positivo, falso positivo ou escalar. A página mostra depois a decisão de referência e as ações que o SOAR executaria.</p>
+    </div>
+    <div class="notice">DADOS FICTÍCIOS · SIMULAÇÃO · NENHUMA AÇÃO REAL</div>
+  </header>
+
+  <section class="sec" aria-label="Cenários">
+    <h3>Cenário de ataque</h3>
+    <div class="scn" id="scn"></div>
+    <p class="scn-desc" id="scn-desc"></p>
+  </section>
+
+  <div class="stats">
+    <div class="nums" id="stats"></div>
+    <button class="link" id="reset" type="button">Limpar as minhas decisões</button>
+  </div>
+
+  <div class="main">
+    <div class="list" id="list" role="list"></div>
+    <article class="detail" id="detail"></article>
+  </div>
+
+  <section class="summary" id="summary" hidden>
+    <h2>Resumo da sessão</h2>
+    <pre id="summary-text"></pre>
+    <button class="btn" id="copy" type="button">Copiar resumo</button>
+  </section>
+
+  <footer>Baseado nas 12 ameaças do guia INCIBE adaptadas a uma PME portuguesa. As decisões ficam apenas neste navegador.</footer>
+</div>
+
+<script>
+const INC = [
+ {t:"Fuga de informação", sev:"ALTA", ativo:"Workstation RH-01 · 192.168.2.40", ip:"192.168.2.40", user:"luisa.pinto@empresa.pt",
+  d:"Colaboradora de RH copiou para USB mais de 800 MB de ficheiros com dados pessoais de colaboradores (RGPD, categorias especiais). O DLP detetou escrita massiva em dispositivo removível fora do horário laboral. Pode ser exigida notificação à CNPD em 72 h.",
+  tac:["TA0009","TA0010","TA0006"], tec:["T1567 Exfiltration Over Web Service","T1052 Exfiltration Over Physical Medium"], pb:"PB-006",
+  hitl:"HITL obrigatório: avaliar dados pessoais e obrigações RGPD", ref:"ESCALAR",
+  soar:["Bloquear portas USB na RH-01","Registar evidências do DLP","Abrir caso para o Encarregado de Proteção de Dados"]},
+ {t:"Phishing bancário", sev:"ALTA", ativo:"7 caixas de correio", ip:"91.228.135.17", url:"http://cgd-onllne.pt/secure/atualizar",
+  d:"Email recebido por 7 colaboradores, aparentemente da CGD, a pedir atualização urgente de credenciais. O link aponta para 'cgd-onllne.pt' (typosquatting, 1 carácter de diferença). 2 colaboradores clicaram e 1 submeteu credenciais. SPF, DKIM e DMARC em falha.",
+  tac:["TA0001","TA0006","TA0043"], tec:["T1566.002 Spearphishing Link","T1656 Impersonation","T1598 Phishing for Information"], pb:"PB-002",
+  hitl:"HITL: confirmar se credenciais foram submetidas; decidir reset e claw-back", ref:"VERDADEIRO_POSITIVO",
+  soar:["Bloquear 91.228.135.17 e o domínio no proxy","Remover o email das 7 caixas","Forçar reset da password do utilizador afetado"]},
+ {t:"Fraude do CEO (BEC)", sev:"CRITICA", ativo:"Departamento Financeiro", ip:"185.220.101.42",
+  d:"Email ao Financeiro com From 'Carlos Moura <carlos.moura@empresa-pt.com>' (domínio parecido; o corporativo é empresa.pt). Pede transferência urgente e confidencial de 18.500 € para o IBAN PT50 0010 0000 5051 1113 7019 3 (banco da Lituânia). O Reply-To é diferente do From. O diretor está em viagem e não respondeu ao telefone.",
+  tac:["TA0001","TA0006","TA0040"], tec:["T1566 Spearphishing","T1656 Impersonation","T1534 Internal Spearphishing"], pb:"PB-007",
+  hitl:"HITL IMEDIATO: congelar pagamento; verificar por telefone direto ao diretor", ref:"ESCALAR",
+  soar:["Bloquear 185.220.101.42","Marcar a transferência como retida","Notificar o responsável financeiro e a administração"]},
+ {t:"Fraude de RH (IBAN)", sev:"ALTA", ativo:"Departamento de RH", ip:"194.165.16.11",
+  d:"Email ao RH de 'andrefonseca@empresa.pt.net' (domínio falso com sufixo extra) a pedir mudança do IBAN de salário para PT50 0033 0000 4523 1197 1050 5 antes do próximo processamento. O colaborador André Fonseca confirmou que não o enviou. A alteração foi bloqueada a tempo.",
+  tac:["TA0001","TA0040"], tec:["T1656 Impersonation","T1566 Phishing","T1598 Phishing for Information"], pb:"PB-008",
+  hitl:"HITL: bloquear alteração; implementar aprovação dupla para IBAN no RH", ref:"VERDADEIRO_POSITIVO",
+  soar:["Bloquear 194.165.16.11","Bloquear o pedido de alteração de IBAN","Alertar o RH sobre o domínio falso"]},
+ {t:"Sextorsão", sev:"MEDIA", ativo:"4 caixas de correio", ip:"45.142.212.100",
+  d:"Campanha recebida por 4 colaboradores com remetente falsificado (From igual à própria conta, SPF em falha). Alega ter captado vídeo comprometedor e exige 0,085 BTC. Inclui uma password antiga do utilizador, vinda de um breach de 2021. A verificação nos endpoints não encontrou RAT nem malware ativo.",
+  tac:["TA0040","TA0001"], tec:["T1657 Financial Theft","T1566 Phishing","T1589 Gather Victim Identity Information"], pb:"PB-009",
+  hitl:"HITL: comunicar aos utilizadores que é fraude; verificar passwords comprometidas", ref:"VERDADEIRO_POSITIVO",
+  soar:["Bloquear 45.142.212.100","Remover o email das caixas","Pedir reset das passwords expostas"]},
+ {t:"Ataque à web corporativa", sev:"CRITICA", ativo:"web-srv-01 · 192.168.1.11", ip:"103.251.167.20", url:"http://empresa.pt/clientes?id=1 OR 1=1--",
+  d:"O WAF detetou injeção SQL no parâmetro 'id' da área de clientes. Após a exploração foi instalada uma webshell em /wp-content/cache/session.php (FIM: ficheiro .php criado pelo processo httpd). Possível exfiltração da base de dados de clientes (nomes, emails, NIF).",
+  tac:["TA0001","TA0002","TA0040"], tec:["T1190 Exploit Public-Facing Application","T1505.003 Web Shell","T1491.002 External Defacement"], pb:"PB-010",
+  hitl:"HITL URGENTE: isolar servidor; avaliar exposição de dados pessoais (CNPD 72 h)", ref:"ESCALAR",
+  soar:["Bloquear 103.251.167.20 no WAF","Isolar web-srv-01 da rede","Preservar a webshell para análise forense"]},
+ {t:"Ransomware", sev:"CRITICA", ativo:"ws-com-03 · 192.168.2.52", ip:"192.168.2.52", hash:"a3f2e8c1d4b7f9e2a5c8d1b4e7f0c3a6",
+  d:"O EDR detetou 'svchost_update.exe' a cifrar ficheiros em massa com extensão .locked. O comando 'vssadmin delete shadows /all /quiet' correu 2 minutos antes. A nota READ_ME_RANSOM.txt apareceu em 14 diretórios partilhados. A propagação por SMB para o NAS (192.168.1.10) está em curso, com 3 partilhas afetadas.",
+  tac:["TA0002","TA0008","TA0040"], tec:["T1486 Data Encrypted for Impact","T1490 Inhibit System Recovery","T1021.001 Remote Desktop Protocol"], pb:"PB-003",
+  hitl:"HITL CRÍTICO: isolar TODA a rede; decidir restauro de backup vs. desencriptação", ref:"ESCALAR",
+  soar:["Isolar ws-com-03 e desligar as partilhas SMB do NAS","Bloquear o hash no EDR","Acionar o plano de continuidade e backups"]},
+ {t:"Falso suporte Microsoft", sev:"ALTA", ativo:"lt-com-01 · 192.168.2.50", ip:"91.92.136.45", user:"miguel.rodrigues",
+  d:"Um colaborador do Comercial recebeu chamada de um falso 'técnico Microsoft' depois de um pop-up de erro (adware). Instalou o AnyDesk a pedido dele. O EDR viu ligação de saída para 91.92.136.45:7070 logo a seguir. O falso técnico teve acesso ao browser e à app bancária durante cerca de 12 minutos.",
+  tac:["TA0001","TA0002","TA0011"], tec:["T1219 Remote Access Software","T1656 Impersonation","T1204 User Execution"], pb:"PB-011",
+  hitl:"HITL: verificar operações bancárias; mudar todas as credenciais do equipamento", ref:"VERDADEIRO_POSITIVO",
+  soar:["Terminar sessão AnyDesk e isolar lt-com-01","Bloquear 91.92.136.45:7070","Pedir revisão das operações bancárias"]},
+ {t:"Email com malware (macro VBA)", sev:"ALTA", ativo:"3 caixas · posto do Financeiro", ip:"185.220.101.99", hash:"5d41402abc4b2a76b9719d911017c592", url:"http://185.220.101.99/payload",
+  d:"Email 'Fatura Vencida #2026-0847' recebido por 3 colaboradores com o anexo Fatura_2026.xlsm. Um colaborador do Financeiro ativou as macros; o WINWORD.EXE lançou powershell.exe, que descarregou um payload de 185.220.101.99. Beacon C2 detetado para 185.220.101.99:443.",
+  tac:["TA0001","TA0002","TA0005"], tec:["T1566.001 Spearphishing Attachment","T1204.002 Malicious File","T1059.005 Visual Basic"], pb:"PB-012",
+  hitl:"HITL: isolar equipamento; bloquear C2; purgar campanha de email", ref:"VERDADEIRO_POSITIVO",
+  soar:["Isolar o posto afetado","Bloquear 185.220.101.99 (C2)","Purgar o anexo das 3 caixas"]},
+ {t:"Ataque DDoS", sev:"ALTA", ativo:"Servidor web · empresa.pt", ip:"45.141.84.120",
+  d:"Ataque volumétrico contra o servidor web: 3,2 Gbps de entrada (normal: 12 Mbps), vindo de uma botnet em 47 países. UDP flood com amplificação DNS (fator 50x). O site empresa.pt está indisponível há 18 minutos e o email externo também foi afetado.",
+  tac:["TA0040"], tec:["T1498 Network Denial of Service","T1498.001 Reflection Amplification"], pb:"PB-005",
+  hitl:"HITL: ativar mitigação CDN/ISP; comunicar impacto a clientes e stakeholders", ref:"VERDADEIRO_POSITIVO",
+  soar:["Pedir filtragem upstream ao ISP","Ativar o centro de scrubbing da CDN","Publicar aviso de indisponibilidade"]},
+ {t:"Adware / malvertising", sev:"MEDIA", ativo:"ws-mkt-01 · 192.168.2.70", ip:"192.168.2.70", url:"http://ads-tracking-cdn.net", user:"Vera Sousa",
+  d:"O posto de Marketing mostra redirecionamentos e pop-ups persistentes. O EDR encontrou a extensão 'PDF Converter Pro', instalada fora da Chrome Web Store oficial. Há tráfego DNS para ads-tracking-cdn.net (malvertising, já bloqueado pelo proxy). Sem evidência de C2 adicional.",
+  tac:["TA0002","TA0003","TA0001"], tec:["T1176 Browser Extensions","T1189 Drive-by Compromise","T1204 User Execution"], pb:"PB-013",
+  hitl:"CONDICIONAL: remover extensão; scan completo; rever política de extensões", ref:"VERDADEIRO_POSITIVO",
+  soar:["Remover a extensão","Correr scan completo em ws-mkt-01","Manter o domínio bloqueado no proxy"]},
+ {t:"Suplantação de fornecedor", sev:"CRITICA", ativo:"Contas a pagar", ip:"193.105.134.55",
+  d:"Email de 'faturacao@tecnologias-acme.pt.com' (o fornecedor real é tecnologias-acme.pt). Fatura #2026-0412 de 9.750 € com IBAN alterado para PT50 0045 0000 3523 8117 5050 1 (banco de Chipre). Thread hijacking: aparece como resposta a uma conversa legítima de junho. O pagamento ainda não foi processado.",
+  tac:["TA0001","TA0040"], tec:["T1656 Impersonation","T1657 Financial Theft","T1566 Phishing","T1199 Trusted Relationship"], pb:"PB-014",
+  hitl:"HITL IMEDIATO: congelar pagamento; ligar ao fornecedor por número CONHECIDO", ref:"ESCALAR",
+  soar:["Bloquear 193.105.134.55","Reter o pagamento da fatura #2026-0412","Pedir confirmação ao fornecedor por canal conhecido"]},
+];
+const SCN = [
+ {id:"SCN-BEC", n:"Fraude financeira e BEC", d:"Uma campanha de phishing evolui para fraude do CEO, fraude de RH e suplantação de fornecedor. Testa a resiliência do Financeiro e do RH.", i:[1,2,3,11]},
+ {id:"SCN-INTRUSION", n:"Intrusão técnica e ransomware", d:"Exploração de uma vulnerabilidade na aplicação web, seguida de propagação lateral de ransomware pela rede interna.", i:[5,6]},
+ {id:"SCN-SOCIAL", n:"Engenharia social no posto", d:"Falso suporte técnico, email malicioso e adware. Testa a formação em segurança do dia a dia.", i:[7,8,10]},
+ {id:"SCN-MISC", n:"Fuga de dados, extorsão e disponibilidade", d:"Fuga de dados pessoais por insider, tentativa de extorsão por email e ataque de negação de serviço.", i:[0,4,9]},
+ {id:"SCN-FULL", n:"Simulação completa", d:"As 12 ameaças INCIBE, para percorrer todo o pipeline de triagem, playbooks e resposta.", i:[0,1,2,3,4,5,6,7,8,9,10,11]},
+];
+const LABEL = {VERDADEIRO_POSITIVO:"Verdadeiro positivo", FALSO_POSITIVO:"Falso positivo", ESCALAR:"Escalar"};
+const KEY = "sochai-demo-decisions-v1";
+let decisions = {}, scn = 0, cur = 0;
+try { decisions = JSON.parse(localStorage.getItem(KEY) || "{}") || {}; } catch (e) { decisions = {}; }
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(decisions)); } catch (e) {} };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ids = () => SCN[scn].i;
+
+function renderScn() {
+  $("scn").innerHTML = SCN.map((s, k) => `<button type="button" data-k="${k}" aria-pressed="${k === scn}">${esc(s.n)}<small>${s.id} · ${s.i.length} incidentes</small></button>`).join("");
+  $("scn-desc").textContent = SCN[scn].d;
+}
+function renderStats() {
+  const l = ids(), done = l.filter(i => decisions[i]);
+  const ok = done.filter(i => decisions[i] === INC[i].ref).length;
+  $("stats").innerHTML = `<span>Revistos <b>${done.length}/${l.length}</b></span><span>Coincidem com a referência <b>${ok}</b></span><span>Escalados <b>${done.filter(i => decisions[i] === "ESCALAR").length}</b></span>`;
+  $("summary").hidden = done.length < l.length;
+  if (done.length === l.length) {
+    $("summary-text").textContent = `${SCN[scn].id} · ${SCN[scn].n}\n` + l.map(i => `${INC[i].t}: ${LABEL[decisions[i]]} (referência: ${LABEL[INC[i].ref]})`).join("\n") + `\nCoincidências: ${ok}/${l.length}`;
+  }
+}
+function renderList() {
+  $("list").innerHTML = ids().map((i, k) => {
+    const x = INC[i], dec = decisions[i];
+    return `<button type="button" role="listitem" class="item sev-${x.sev}${dec ? " done" : ""}" data-k="${k}" aria-current="${k === cur}">
+      <span class="n">#${i + 1}</span><span class="t">${esc(x.t)}</span><span class="pill ${x.sev}">${x.sev}</span>
+      <span></span><span class="st">${dec ? "✓ " + LABEL[dec] : "por rever"}</span><span></span></button>`;
+  }).join("");
+}
+function renderDetail() {
+  const l = ids(), i = l[cur], x = INC[i], dec = decisions[i];
+  const rows = [["Ativo", x.ativo], ["IP de origem", x.ip]];
+  if (x.user) rows.push(["Utilizador", x.user]);
+  if (x.url) rows.push(["URL", x.url]);
+  if (x.hash) rows.push(["Hash", x.hash]);
+  const result = dec ? `<div class="result ${dec === x.ref ? "match" : ""}">
+      <b>${dec === x.ref ? "Coincide com a decisão de referência." : "Decisão de referência: " + LABEL[x.ref] + "."}</b>
+      <span>Ações que o SOAR executaria (simuladas):</span>
+      <ul>${x.soar.map(a => `<li>${esc(a)}</li>`).join("")}</ul></div>` : "";
+  $("detail").innerHTML = `
+    <div class="detail-head"><h2>${esc(x.t)}</h2><span class="pill ${x.sev}">${x.sev}</span><span class="pill tag">${x.pb}</span></div>
+    <div class="sec"><h3>O que foi detetado</h3><p>${esc(x.d)}</p></div>
+    <div class="sec"><h3>Indicadores</h3><dl>${rows.map(r => `<dt>${r[0]}</dt><dd class="mono">${esc(r[1])}</dd>`).join("")}</dl></div>
+    <div class="sec"><h3>MITRE ATT&amp;CK</h3><div class="chips">${x.tac.map(t => `<span class="pill tag">${t}</span>`).join("")}${x.tec.map(t => `<span class="pill tag">${esc(t)}</span>`).join("")}</div></div>
+    <div class="sec"><h3>Nota para o analista</h3><p class="hitl">${esc(x.hitl)}</p></div>
+    <div class="sec"><h3>A sua decisão</h3><div class="decide">${Object.keys(LABEL).map(k => `<button type="button" data-d="${k}" aria-pressed="${dec === k}">${LABEL[k]}</button>`).join("")}</div></div>
+    ${result}
+    <div class="nav"><button type="button" id="prev" ${cur === 0 ? "disabled" : ""}>← Anterior</button><button type="button" id="next" ${cur === l.length - 1 ? "disabled" : ""}>Seguinte →</button></div>`;
+}
+function renderAll() { renderScn(); renderStats(); renderList(); renderDetail(); }
+
+$("scn").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { scn = +b.dataset.k; cur = 0; renderAll(); } });
+$("list").addEventListener("click", e => { const b = e.target.closest("button"); if (b) { cur = +b.dataset.k; renderList(); renderDetail(); } });
+$("detail").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.d) { decisions[ids()[cur]] = b.dataset.d; save(); renderStats(); renderList(); renderDetail(); }
+  else if (b.id === "prev" && cur > 0) { cur--; renderList(); renderDetail(); }
+  else if (b.id === "next" && cur < ids().length - 1) { cur++; renderList(); renderDetail(); }
+});
+$("reset").addEventListener("click", () => { decisions = {}; save(); renderAll(); });
+$("copy").addEventListener("click", () => {
+  const t = $("summary-text").textContent, b = $("copy");
+  const done = () => { b.textContent = "Copiado"; setTimeout(() => b.textContent = "Copiar resumo", 1500); };
+  const sel = () => { const r = document.createRange(); r.selectNodeContents($("summary-text")); const s = getSelection(); s.removeAllRanges(); s.addRange(r); };
+  (navigator.clipboard ? navigator.clipboard.writeText(t).then(done) : Promise.reject()).catch(sel);
+});
+renderAll();
+</script>
+
+</body>
+</html>

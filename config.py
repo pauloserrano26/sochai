@@ -6,6 +6,11 @@ load_dotenv()
 class Config:
     # API Keys principais
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+    # Usada apenas pelo estudo do TFM (estudo_tfm.py); o resto do SOCHAI continua na OpenAI.
+    ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+    ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+    # Só necessário se a chave não estiver associada a um workspace (erro 400 "not scoped to a workspace").
+    ANTHROPIC_WORKSPACE_ID = os.getenv("ANTHROPIC_WORKSPACE_ID")
     TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
     VIRUSTOTAL_API_KEY = os.getenv("VIRUSTOTAL_API_KEY")
     
@@ -32,6 +37,12 @@ class Config:
     HITL_SLA_CRITICAL = 15
     HITL_SLA_HIGH = 30
     HITL_SLA_NORMAL = 60
+
+    # Captura automática de métricas a cada incidente ingerido. Dá uma série
+    # temporal alinhada com o fluxo de incidentes (é o eixo do estudo de
+    # eficácia), ao custo de uma linha em metric_snapshots por alerta — cada
+    # payload ronda os 5 KB. Desligar com AUTO_SNAPSHOT_ON_INCIDENT=0 no .env.
+    AUTO_SNAPSHOT_ON_INCIDENT = os.getenv("AUTO_SNAPSHOT_ON_INCIDENT", "1") not in ("0", "false", "False")
 
     # Validação de configuração — aviso sem bloquear arranque
     @classmethod

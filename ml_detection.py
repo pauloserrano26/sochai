@@ -56,6 +56,10 @@ class SOCMLDetector:
         self._trained = False
         self._train_on_synthetic()
 
+        from calibracao import CalibradorConfianca
+        self.calibrador = CalibradorConfianca()
+        self.calibrador.ajustar_sintetico(self._score_batch)
+
     # ------------------------------------------------------------------ #
     # Public API
     # ------------------------------------------------------------------ #
@@ -140,7 +144,54 @@ class SOCMLDetector:
 
         X_scaled = self._scaler.fit_transform(normal)
         self._iso_forest.fit(X_scaled)
+        # Alerta "normal típico" usado como referência nas atribuições Shapley.
+        self._baseline = np.median(normal, axis=0)
         self._trained = True
+
+    # ------------------------------------------------------------------ #
+    # Attribution (exact Shapley values)
+    # ------------------------------------------------------------------ #
+
+    def _score_batch(self, X_raw: np.ndarray) -> np.ndarray:
+        """Score de anomalia 0-1 (o mesmo mapeamento de detect()) para várias linhas."""
+        return np.clip(self._raw_risk(X_raw), 0.0, 1.0)
+
+    def _raw_risk(self, X_raw: np.ndarray) -> np.ndarray:
+        """Score não truncado (0.5 - decision_function): maior = mais anómalo."""
+        return 0.5 - self._iso_forest.decision_function(self._scaler.transform(X_raw))
+
+    def _shapley(self, feats: np.ndarray) -> Dict:
+        """
+        Valores de Shapley exatos (interventional) por feature, face à referência
+        normal. Uma feature "ausente" assume o valor de referência. Com 10 features
+        são 2^10 coligações, avaliadas numa única chamada em lote ao modelo.
+
+        Propriedade de eficiência: sum(phi) == risco(alerta) - risco(referência).
+        phi > 0 empurra o score para anómalo; phi < 0 aproxima-o do normal.
+        """
+        from math import factorial
+
+        x = feats[0]
+        n = len(x)
+        masks = ((np.arange(2 ** n)[:, None] >> np.arange(n)) & 1).astype(bool)
+        X = np.where(masks, x, self._baseline)
+        values = self._raw_risk(X)
+
+        phi = np.zeros(n)
+        sizes = masks.sum(axis=1)
+        for i in range(n):
+            without = np.flatnonzero(~masks[:, i])
+            with_i = without | (1 << i)
+            s = sizes[without]
+            weights = np.array([factorial(k) * factorial(n - k - 1) / factorial(n) for k in range(n)])
+            phi[i] = float(np.sum(weights[s] * (values[with_i] - values[without])))
+
+        return {
+            "values": {name: round(float(p), 4) for name, p in zip(FEATURE_NAMES, phi)},
+            "baseline_score": round(float(values[0]), 4),
+            "alert_score": round(float(values[-1]), 4),
+            "method": "Valores de Shapley exatos (referência: alerta normal típico)",
+        }
 
     # ------------------------------------------------------------------ #
     # Explanation
@@ -161,13 +212,19 @@ class SOCMLDetector:
         else:
             summary = "PADRÃO NORMAL — monitoramento de rotina"
 
+        prob = self.calibrador.prob(score)
+
         return {
             "anomaly_score": round(score, 4),
             "is_anomaly": is_anomaly,
             "decision_summary": summary,
-            "confidence": self._confidence_label(score),
+            "calibrated_probability": round(prob, 3),
+            "confidence": self._confidence_label(prob),
+            "confidence_method": self.calibrador.descricao(),
+            "calibration": self.calibrador.info(),
             "ml_method": "Isolation Forest (200 estimadores)",
             "feature_contributions": contributions,
+            "feature_attributions": self._shapley(feats.reshape(1, -1)),
             "risk_factors": risks,
             "recommended_action": self._recommend(score),
         }
@@ -193,14 +250,15 @@ class SOCMLDetector:
         return risks
 
     @staticmethod
-    def _confidence_label(score: float) -> str:
-        if score > 0.80:
-            return "Alta (>80%)"
-        if score > 0.60:
-            return "Média-Alta (60-80%)"
-        if score > 0.40:
-            return "Média (40-60%)"
-        return "Baixa (<40%)"
+    def _confidence_label(prob: float) -> str:
+        """Nível textual a partir da probabilidade CALIBRADA de ameaça real."""
+        nivel = (
+            "Alta" if prob > 0.80 else
+            "Média-Alta" if prob > 0.60 else
+            "Média" if prob > 0.40 else
+            "Baixa"
+        )
+        return f"{nivel} — P(ameaça real) ≈ {prob:.0%}"
 
     @staticmethod
     def _recommend(score: float) -> str:
@@ -216,6 +274,11 @@ class SOCMLDetector:
 # Lazy singleton — the IsolationForest is only imported/trained on first real
 # use, not at module import time (training + sklearn import cost ~3s).
 _ml_detector: Optional[SOCMLDetector] = None
+
+
+def recalibrar_com_feedback(feedback) -> bool:
+    """Reajusta o calibrador com decisões reais [(score, 1=VP|0=FP), ...]."""
+    return get_ml_detector().calibrador.recalibrar(feedback)
 
 
 def get_ml_detector() -> SOCMLDetector:

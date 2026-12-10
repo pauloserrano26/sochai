@@ -10,6 +10,8 @@ token.json
 service_account*.json
 users_auth.json
 credenciais*.txt
+# Ligação código do participante → nome de utilizador (estudo_tfm.py) e outros dados locais
+*.local.json
 
 # Base de dados local (contém dados de participantes do estudo)
 *.db

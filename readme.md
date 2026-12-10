@@ -1,142 +1,121 @@
-# MESI SOCHAI Dashboard
+# SOCHAI — Security Operations Center, Human and Artificial Intelligence
 
-Plataforma de SOCHAI (Security Operations Center Human Artificial Inteligence) com componente de treino gamificado para colaboradores e analistas júnior, desenvolvida no âmbito do **Mestrado em
-Engenharia de Segurança Informática (MESI)** — ano letivo 2025/26,
-Instituto Politécnico de Beja (IPBeja).
+Protótipo de um SOC de baixo custo para PME que liga a deteção e resposta a incidentes
+à formação gamificada dos colaboradores: os incidentes tratados pelo SOC geram missões
+de treino, e o desempenho nessas missões atualiza um **Human Risk Score (HRS)** que
+regressa ao SOC.
 
-> ⚠️ **Projeto académico / educativo.** Todos os dados (eventos, logs, IPs,
-> domínios) são **sintéticos**. Não contém qualquer informação real de
-> produção, de utilizadores ou de organizações. IPs em ranges RFC1918 /
-> TEST-NET; domínios `.example` / `.test`.
+Desenvolvido no âmbito do **Mestrado em Engenharia de Segurança Informática (MESI)**,
+Universidade Politécnica de Beja (IPBeja).
 
----
-
-## Objetivo
-
-Disponibilizar um ambiente de SOCHAI funcional, inspirado em soluções como o
-Cortex XSIAM, que sirva simultaneamente para:
-
-- **Operação:** ingestão e normalização de eventos, correlação e deteção
-  mapeada à matriz MITRE ATT&CK, e visualização de alertas em tempo real.
-- **Treino:** ambiente gamificado (missões, desafios CTF, XP, ranks, badges)
-  para desenvolvimento de competências de colaboradores e analistas em formação.
+> ⚠️ **Projeto académico.** Os dados de demonstração (eventos, logs, IPs, domínios,
+> colaboradores) são **sintéticos**: IPs em blocos RFC 1918 / TEST-NET e domínios `.test`.
+> A execução das ações de resposta (SOAR) é **simulada**: as ações são selecionadas e
+> registadas, mas não atuam sobre infraestrutura real. Não usar em produção.
 
 ---
 
-## Arquitetura
+## Arquitetura (6 camadas)
 
-O sistema organiza-se em camadas:
+| Camada | Módulos | O que faz |
+|---|---|---|
+| Entrada / L1 Telemetria | `api_main.py`, `webhook_server.py`, `database.py` | API REST (FastAPI) com validação Pydantic; persistência SQLite via SQLAlchemy |
+| L2 Deteção | `ml_detection.py`, `calibracao.py` | Isolation Forest (10 atributos); valores de Shapley exatos por atributo; probabilidade calibrada (regressão isotónica), reajustada com as decisões dos analistas |
+| L3 Orquestração e playbooks | `supervisor.py`, `agents.py`, `tools.py`, `playbook_engine.py` | Supervisor LangGraph com 3 agentes (Alert Analyzer, Threat Analyzer, Notification Agent); playbooks gerados por RAG (TF-IDF) + LLM |
+| L4 XAI / HITL | `xai_hitl.py`, `api_confianca.py` | Explicação ao analista; fila de revisão humana com SLA dinâmico; medição da confiança do analista (com vs sem XAI) |
+| L5 Gamificação | `gamification.py`, `portal_colaborador.py`, `email_parser.py`, `analise_triagem.py` | Missões, XP, badges, leaderboards, HRS; simulação de phishing; reporte de emails suspeitos (análise do `.eml`: SPF/DKIM/DMARC, links, anexos) |
+| L6 SOAR | `soar_executor.py` | Seleção graduada de ações; ações críticas exigem aprovação humana; execução simulada |
+| Interface | `dashboard.py`, `auth.py`, `ui_state.py` | Dashboard Streamlit com início de sessão e dois perfis (staff / colaborador) |
 
-```
-app/
-  api/      # endpoints REST + WebSocket (alertas em tempo real)
-  ingest/   # parsers e normalização de eventos (schema ECS-like)
-  detect/   # motor de correlação + regras YAML (MITRE ATT&CK)
-  gamify/   # XP, ranks, badges, leaderboard, missões
-  db/       # acesso SQLite, schema, migrações
-config/
-  missions.yaml   # definição das missões de treino
-  rules/          # regras de correlação
-tests/
-  fixtures/       # dados sintéticos para testes
-```
+Outros módulos: `asset_threat_model.py` (cenários derivados do inventário de ativos),
+`metrics_snapshot.py` (linha de base T0 e série temporal de métricas), `ensaios.py`
+(guardar / repor o estado do SOC entre ensaios), `estudo_tfm.py` e `api_estudo.py`
+(estudo com participantes), `analise_eficacia.py`, `simulacao_*.py` e `seed_*.py`.
 
-O fluxo principal: os eventos entram pela camada de **ingestão**, são
-normalizados para um schema comum, percorrem o **motor de deteção** (que
-gera alertas anotados com a técnica ATT&CK correspondente) e são entregues
-ao **dashboard** via WebSocket. As ações dos analistas alimentam a camada
-de **gamificação**.
+APIs externas (todas opcionais): OpenAI, Anthropic, VirusTotal, Tavily e Gmail (OAuth 2.0).
+Sem chaves, o SOCHAI arranca na mesma e as funções que dependem delas ficam desativadas.
 
 ---
 
-## Stack tecnológico
+## Instalação
 
-| Componente        | Tecnologia            |
-|-------------------|-----------------------|
-| Backend / API     | FastAPI               |
-| Tempo real        | WebSockets            |
-| Base de dados     | SQLite                |
-| Validação         | Pydantic              |
-| Frontend          | JavaScript (vanilla)  |
-| Testes            | pytest                |
-| Lint / formatação | ruff · black · mypy   |
-
----
-
-## Requisitos
-
-- Python 3.11+
-- Ambiente virtual recomendado (`.venv`)
-
----
-
-## Instalação e execução
+Requisitos: Python 3.12 ou superior.
 
 ```bash
-# Clonar e entrar no projeto
-git clone https://github.com/<user>/mesi-soc-dashboard.git
-cd mesi-soc-dashboard
-
-# Ambiente virtual
 python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-
-# Dependências
+.venv\Scripts\activate            # Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 
-# Variáveis de ambiente (copiar e preencher)
-cp .env.example .env
-
-# Arrancar o servidor
-uvicorn app.api.main:app --reload
+copy .env.example .env            # Linux/macOS: cp .env.example .env
+# preencher no .env as suas próprias chaves de desenvolvimento
 ```
 
-O dashboard fica disponível em `http://127.0.0.1:8000`.
+## Execução
+
+No Windows, `arrancar.bat` (ou `start_soc.ps1`) arranca os dois serviços e abre o browser.
+Manualmente, em dois terminais:
+
+```bash
+python api_main.py                     # API      → http://localhost:8000  (docs: /docs)
+python -m streamlit run dashboard.py   # Dashboard → http://localhost:8501
+```
+
+A base de dados `soc_database.db` é criada no primeiro arranque, com dados de demonstração.
+`python demo_incidentes.py` gera incidentes simulados; `python seed_pme.py` acrescenta ativos.
+
+## Acessos
+
+O primeiro arranque cria contas iniciais (ver `auth.py`) num ficheiro local
+`users_auth.json`, que não é versionado. **Mude as palavras-passe iniciais antes de
+qualquer utilização partilhada.** Um utilizador `staff` cria novas contas em
+**⚙️ Administração → 👥 Acessos**.
+
+| Perfil | Acesso |
+|---|---|
+| `staff` | Plataforma SOC completa e gestão de acessos |
+| `colaborador` | Gamificação, Playbooks e Incidentes (só leitura); separador do estudo, se a conta estiver ligada a um participante |
 
 ---
 
-## Acessos e níveis de permissão
+## Estudo com participantes (dissertação)
 
-O dashboard (`streamlit run dashboard.py`) tem agora ecrã de início de sessão
-(módulo [`auth.py`](./auth.py)). Há dois níveis:
+Separador **🧪 Estudo TFM**: participantes dos grupos UC (utilizadores comuns) e TI
+(estudantes de TI), identificados apenas por código (UC-01…, TI-01…). Cada um responde a
+cenários de incidente gerados por IA a partir do seu ativo e vulnerabilidade, precedidos
+de um cenário de prática; o servidor mede o tempo de reação. Resultados em CSV:
+`GET /api/estudo/resultados.csv?grupo=UC|TI`.
 
-| Nível         | Acesso |
-|---------------|--------|
-| `staff`       | Plataforma SOC completa (todas as tabs) + gestão de acessos |
-| `colaborador` | Apenas **Gamificação**, **Playbooks** e **Incidentes** (vista de acompanhamento — em curso / por resolver / resolvidos, só leitura) — ver [`portal_colaborador.py`](./portal_colaborador.py) |
+A ligação entre o código de cada participante e o seu nome de utilizador **não está no
+código**: fica no ficheiro local `participantes_tfm.local.json` (`{"UC-01": "utilizador", …}`),
+excluído do repositório. Sem esse ficheiro, cada participante usa o próprio código como
+nome de utilizador (ex.: `uc-01`).
 
-Credenciais iniciais (criadas no primeiro arranque em `users_auth.json`, que
-**não** é versionado):
-
-| Utilizador    | Palavra-passe | Nível        |
-|---------------|---------------|--------------|
-| `admin`       | `sochai123`   | staff        |
-| `analista`    | `sochai123`   | staff        |
-| `colaborador` | `colab123`    | colaborador  |
-
-Um utilizador `staff` cria novos acessos de colaborador na barra lateral
-(**👥 Gerir acessos ao portal**). As palavras-passe são guardadas apenas como
-hash SHA-256.
+```bash
+python seed_tfm.py            # carrega os participantes e os respetivos ativos
+```
 
 ---
 
 ## Testes
 
 ```bash
-pytest                 # suite completa
-pytest tests/detect/   # apenas um módulo
+python test_soc.py            # 45 testes; base de dados em memória (não toca na soc_database.db)
+python -m pytest              # testes em tests/; cada um usa uma base de dados temporária
+python test_integration.py    # testes de integração: arranca a API e usa a base de dados real
 ```
-
-Todos os testes usam exclusivamente fixtures sintéticos em `tests/fixtures/`.
 
 ---
 
-## Convenções de desenvolvimento
+## Privacidade e segurança
 
-As regras do projeto (dados sintéticos, validação Pydantic, SQL
-parametrizado, idempotência da gamificação, testes obrigatórios) estão
-documentadas em [`CLAUDE.md`](./CLAUDE.md). As permissões da ferramenta de
-assistência estão em `.claude/settings.json`.
+- Nunca versionados (`.gitignore`): `.env`, bases de dados e respetivas cópias, contas
+  (`users_auth.json`), credenciais e o ficheiro local de participantes.
+- Consultas à base de dados feitas pelo ORM (SQLAlchemy), com parâmetros.
+- **Limitações conhecidas** (protótipo, não usar em produção):
+  - a API não tem autenticação nem controlo de acessos por endpoint, e escuta em todas as
+    interfaces (`0.0.0.0`); usar apenas em rede local controlada;
+  - as palavras-passe da dashboard são guardadas com SHA-256 sem salt;
+  - as ações SOAR são simuladas.
 
 ---
 
@@ -145,10 +124,7 @@ assistência estão em `.claude/settings.json`.
 | | |
 |---|---|
 | **Mestrado** | Engenharia de Segurança Informática (MESI) |
-| **Instituição** | Instituto Politécnico de Beja (IPBeja) |
-| **Ano letivo** | 2025/26 |
-
----
+| **Instituição** | Universidade Politécnica de Beja (IPBeja) |
 
 ## Licença
 
